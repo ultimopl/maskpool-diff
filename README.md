@@ -193,6 +193,19 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for C++ / `ggml-vulkan` (`stabl
 
 ---
 
+## Limitations & Tradeoffs
+
+MaskPool-Diff is a **sparsity-dependent** optimization, not a universal speedup:
+
+- **Large subjects & busy/opaque backgrounds**: Speedup scales with the fraction of blank background patches dropped. If the subject (plus border dilation) fills **> 80–85%** of the canvas — or if generating a full-frame opaque scene (landscapes, interiors, textured backgrounds) — almost no tokens can be pooled and runtime converges to **1.0×** (automatic dense fallback avoids regressions, but provides no gain).
+- **Locked silhouette boundary (no large expansion)**: Once the active mask is fixed (Step 0 for `Qwen-Image-Edit` / B/W masks, or after warmup for auto-silhouette), new elements like wide wings, capes, or floating particles cannot extend beyond the dilated mask. Use larger dilation (`--dilation 2` / `QWEN_MASKPOOL_DIL=2`) when edits expand the silhouette.
+- **Preserved background in `Qwen-Image-Edit`**: Dropped background patches use the analytic flow velocity `v_bg = (x_t - ref) / sigma`, which locks the outer region to the reference image's background. Asking the prompt to recolor or replace the background will cause a visible seam at the mask boundary — use `QWEN_MASKPOOL=1` only for foreground edits that keep the original background.
+- **Thin 1px outlines need dense tail steps**: Running sparse all the way to the final step (`--tail 0`) can slightly jitter 1px pixel-art outlines on narrow geometry (e.g., sword blades). Keeping 1–2 final dense tail steps (`4-10-2` sandwich) fixes this at a small latency cost.
+- **Fixed non-DiT overhead**: Text encoding (`Qwen3-VL` / `Qwen2.5-VL`), VAE encode/decode, and initial model weight loading are unaffected, so total wall-clock speedup is smaller than per-step DiT speedup on short (e.g. 4-step) runs.
+- **Stage-1 predictor domain fit**: `MicroSilhouettePredictor` is a lightweight MLP that only generalizes to the prompt/asset distribution it is trained on; out-of-distribution prompts should fall back to zero-training Auto-Silhouette or a manual B/W mask.
+
+---
+
 ## Related Work
 - **UltraTex (2026)** — Background Token Dropping for 3D multi-view DiT texturing.
 - **SparseDiT (NeurIPS)** & **CoReDiT (CVPRW)** — Spatial token pruning and pooling/reconstruction in Diffusion Transformers.
