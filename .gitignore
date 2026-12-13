@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+out/
+*.pt
+*.safetensors
+*.gguf
