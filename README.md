@@ -2,16 +2,45 @@
 
 **Zero-training background token pooling for Diffusion Transformers (DiT / Flow models).**
 
-When generating sprites, characters, or isolated objects on transparent or solid backgrounds, Diffusion Transformers waste 40–75% of their compute running global self-attention and MLP layers over empty background patches.
+When generating sprites, characters, or isolated objects on transparent or solid backgrounds, Diffusion Transformers waste **40–75% of their compute** running global self-attention and MLP layers over empty background patches.
 
-**MaskPool-Diff** omits that wasted computation with zero retraining by:
-1. **Gathering** only active foreground patches (+ a 1-patch border for outline context) before the Transformer core.
-2. **Pooling** all blank background patches into **1 shared background summary token** (preserving global attention-sink / framing behavior so zero background artifacts appear).
-3. **Scattering** active tokens back and broadcasting the pooled background token to dropped positions before decoding.
+**MaskPool-Diff** omits that wasted computation with **zero retraining**:
+1. **Gather** only active foreground patches (+ a 1-patch border for outline context) before the Transformer core.
+2. **Pool** all blank background patches into **1 shared background summary token** (preserving global attention-sink / framing behavior so zero background artifacts appear).
+3. **Scatter** active tokens back and broadcast the pooled background token to dropped positions before decoding.
 
-It supports two modes:
-- **Known-Mask Mode**: When the silhouette or edit region is known at Step 0 (e.g., sprite editing, modular character parts, masked inpainting).
-- **Auto-Silhouette Mode (Zero Extra Models)**: Runs Steps 1–3 dense so the model sketches its own rough `alpha` silhouette, then automatically switches to Pooled Sparse Core for Steps 4–16.
+---
+
+## How It Works
+
+```
+  Input 64×64 (OKLab + alpha)
+        │
+  ┌─────▼──────────────────────────────┐
+  │ Downsample: 64×64 → 32×32 → 16×16  │  (256 spatial tokens)
+  └─────┬──────────────────────────────┘
+        │
+  ┌─────▼─────────────────────────────────────────────────────────┐
+  │ Dense Core Layers [0 .. layer_start)                          │
+  ├───────────────────────────────────────────────────────────────┤
+  │ Sparse Pooled Core Layers [layer_start .. layer_end):         │
+  │   • Active silhouette + border:  K tokens (original RoPE xy)  │
+  │   • Dropped blank background:    1 mean-pooled token (NaN xy) │
+  │   → Run Transformer blocks on (S + K + 1) instead of (S + 256)│
+  │   → Scatter K back, broadcast pooled BG token to dropped idx  │
+  ├───────────────────────────────────────────────────────────────┤
+  │ Dense Core Layers [layer_end .. 16)                           │
+  └─────┬─────────────────────────────────────────────────────────┘
+        │
+  ┌─────▼──────────────────────────────┐
+  │ Upsample: 16×16 → 32×32 → 64×64    │  (skip connections + palette head)
+  └────────────────────────────────────┘
+```
+
+### Why 1 Pooled Background Token Matters
+- **Hard dropping** blank patches leaves stale pre-core features in the skipped positions, which decode into gray background blobs when merged with `32×32` and `64×64` skip connections.
+- **Averaging** all blank patches into **1 shared background token** (with position-free `NaN` RoPE) lets foreground tokens still attend to "empty background" while updating the background representation cleanly at **1/N** cost.
+- **Dense → Sparse → Dense Sandwich (`4-10-2`)**: Running the first 4 steps dense lets the model sketch its own `alpha` silhouette automatically (zero extra models!), running the middle 10 steps sparse skips the bulk of compute, and running the final 2 steps dense restores razor-sharp 1px pixel-art outlines on thin shapes like sword blades.
 
 ---
 
@@ -27,9 +56,9 @@ It supports two modes:
 
 ![Dense vs Hard Pruned vs Pooled BG Token](results/sparse_compare.png)
 
-### 2. Zero-Training Auto-Silhouette (Steps 1–3 Dense → Steps 4–16 Pooled Sparse)
+### 2. Zero-Training Auto-Silhouette (3 Dense → 13 Pooled Sparse)
 
-| Prompt | Dense (16/16) | Auto-Sparse (3 dense → 13 sparse) | Active Core Tokens | Speedup |
+| Prompt | Dense (16/16) | Auto-Sparse (3-13) | Active Core Tokens | Speedup |
 |---|---:|---:|---:|---:|
 | **Knight** | 23.23 s | **18.18 s** | 152 / 256 (59%) | **1.28×** |
 | **Golden Sword** | 23.35 s | **15.14 s** | 83 / 256 (32%) | **1.54×** |
@@ -37,7 +66,7 @@ It supports two modes:
 ![Dense vs Auto-Sparse Comparison](results/auto_sparse_compare.png)
 
 ### 3. Dense → Sparse → Dense Sandwich (4 Dense → 10 Pooled Sparse → 2 Dense)
-Running the final 2 steps dense restores razor-sharp 1px outlines on thin geometry (like sword blades):
+Adding 2 dense tail steps sharpens 1px outlines on thin geometry (e.g., sword blades):
 
 | Prompt | Dense (16/16) | Sandwich (4-10-2) | Active Core Tokens | Speedup |
 |---|---:|---:|---:|---:|
@@ -48,16 +77,67 @@ Running the final 2 steps dense restores razor-sharp 1px outlines on thin geomet
 
 ---
 
-## Running the Benchmark
+## Usage
+
+### Interactive Layer & Step Playground (`ui.py`)
+Includes sliders for **Mask Start Layer (`0–15`)**, **Mask End Layer (`1–16`)**, **Warmup Dense Steps**, **Tail Dense Steps**, **Alpha Threshold**, and **Mask Border Dilation**, with a live 16-block layer visualizer and side-by-side Dense vs. MaskPool comparison:
 
 ```bash
-python experiments/rdflow_sparse_bench.py --rdflow-dir ~/rd-flow-64
+~/rd-flow-64/.venv/bin/python ui.py --rdflow-dir ~/rd-flow-64 --host 0.0.0.0 --port 8199
 ```
+Open `http://<host>:8199/` in your browser.
+
+### CLI Benchmark (`experiments/rdflow_sparse_bench.py`)
+
+```bash
+# Recommended balanced preset (crisp 1px outlines)
+python experiments/rdflow_sparse_bench.py \
+  --rdflow-dir ~/rd-flow-64 \
+  --warmup 4 --tail 2 --layer-start 0 --layer-end 16
+
+# Mid-layer-only masking (keep first 2 & last 2 core layers dense)
+python experiments/rdflow_sparse_bench.py \
+  --rdflow-dir ~/rd-flow-64 \
+  --warmup 3 --tail 1 --layer-start 2 --layer-end 14
+```
+
+| Parameter | Default | Description |
+|---|---:|---|
+| `--warmup` | `4` | Initial dense denoising steps before extracting the `alpha` silhouette |
+| `--tail` | `2` | Final dense denoising steps for crisp 1px outline sharpening |
+| `--layer-start` | `0` | First `16×16` core Transformer block (`0..15`) to run in Pooled Sparse mode |
+| `--layer-end` | `16` | End `16×16` core Transformer block (`1..16`, exclusive) |
+
+---
+
+## Applicability Beyond `rd-flow-64`
+
+| Model | Core Architecture | Expected Gain | Notes |
+|---|---|---|---|
+| **`rd-flow-64`** | Hourglass + 16-layer `16×16` core | **1.25–1.6×** (core-only) / **~2×+** with empty `8×8` window skipping | Has native `alpha` channel for zero-training auto-silhouette |
+| **`Qwen-Image-Edit 2511`** | Pure 60-layer RoPE MMDiT | **2.5–3×** | No dense hourglass overhead; reference image gives exact background mask at Step 0 |
+| **`FLUX` / `SD3`** | Pure RoPE MMDiT | **2–3×** | Ideal for solid-background sprite/product generation or masked inpainting |
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for C++ / `ggml-vulkan` (`stable-diffusion.cpp`) implementation notes.
+
+---
+
+## Related Work
+- **UltraTex (2026)** — Background Token Dropping for 3D multi-view DiT texturing.
+- **SparseDiT (NeurIPS)** & **CoReDiT (CVPRW)** — Spatial token pruning and pooling/reconstruction in Diffusion Transformers.
+- **ToCa / SiTo** — Training-free token caching and merging for DiTs.
+
+`MaskPool-Diff` focuses on **zero-training, single-token background pooling + RGBA auto-silhouette sandwich scheduling** for local, consumer-GPU sprite & character pipelines (`rd-flow-64`, `stable-diffusion.cpp`, `Qwen-Image-Edit`).
 
 ## Roadmap
 - [x] PyTorch proof-of-concept on `rd-flow-64` (Known-Mask + 1 Pooled BG Token)
-- [x] Zero-training Auto-Silhouette Early-Exit (Step 3 `alpha` → Steps 4–16 sparse)
+- [x] Zero-training Auto-Silhouette Early-Exit (`alpha` → Pooled Sparse Core)
+- [x] Dense → Sparse → Dense (`4-10-2`) sandwich for razor-sharp 1px outlines
+- [x] Per-layer core masking sliders (`--layer-start` / `--layer-end`) & interactive web UI (`ui.py`)
 - [ ] Skip empty `8×8` windows in `down0`/`down1`/`up1`/`up0` for additional speedup
 - [ ] Port Pooled Sparse Core to `sd-cpp-rdflow` (`ggml-vulkan` C++)
 - [ ] Port Known-Background Token Pooling to `Qwen-Image-Edit` 60-layer MMDiT in `stable-diffusion.cpp`
-- [ ] Optional Stage-1 micro B/W silhouette predictor (`16×16` binary mask in <5 ms)
+- [ ] Optional Stage-1 micro B/W silhouette predictor (`16×16` binary mask in `<5 ms`)
+
+## License
+MIT — see [LICENSE](LICENSE).
