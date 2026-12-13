@@ -85,6 +85,21 @@ Skipping empty `8×8` windows (with 1 pooled background window in attention + 1 
 
 ![Dense vs Core-Only vs Core+Sparse Windows](results/window_sparse_compare.png)
 
+### 5. Native `ggml-vulkan` C++ Port (`sd-cpp-rdflow`, AMD BC-250 `RADV GFX1013`)
+Ported directly into `stable-diffusion.cpp` (`rd-flow-64` branch) via `ggml_get_rows` gather, `ggml_mul_mat(..., 1/D)` background pooling, and single-op `ggml_get_rows(..., scatter_map)` broadcast (patch: [patches/sd-cpp-rdflow-maskpool.patch](patches/sd-cpp-rdflow-maskpool.patch)):
+
+| Prompt | Dense Step Speed | MaskPool Step Speed (`4-10-2`) | Active Core Tokens | Per-Step Speedup |
+|---|---:|---:|---:|---:|
+| **Knight** | 7.90 it/s (126.6 ms) | **9.75 it/s** (102.6 ms) | 145 / 256 (57%) | **1.23×** |
+| **Golden Sword** | 7.78 it/s (128.5 ms) | **11.23 it/s** (89.0 ms) | 85 / 256 (33%) | **1.44×** |
+
+```bash
+# Enable in sd-cli / sd-server (defaults: warmup=4, tail=2, thresh=-0.6, dil=1)
+RD_FLOW_MASKPOOL=1 rd-flow-64 --prompt "..." --seed 42 -o out.png
+```
+
+![Dense vs MaskPool-Diff Vulkan C++ Comparison](results/vulkan_compare.png)
+
 ---
 
 ## Setup and tests
@@ -163,7 +178,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for C++ / `ggml-vulkan` (`stabl
 - [x] Dense → Sparse → Dense (`4-10-2`) sandwich for razor-sharp 1px outlines
 - [x] Per-layer core masking sliders (`--layer-start` / `--layer-end`) & interactive web UI (`ui.py`)
 - [x] Skip empty `8×8` windows in `down0`/`down1`/`up1`/`up0` for additional speedup
-- [ ] Port Pooled Sparse Core to `sd-cpp-rdflow` (`ggml-vulkan` C++)
+- [x] Port Pooled Sparse Core to `sd-cpp-rdflow` (`ggml-vulkan` C++)
 - [ ] Port Known-Background Token Pooling to `Qwen-Image-Edit` 60-layer MMDiT in `stable-diffusion.cpp`
 - [ ] Optional Stage-1 micro B/W silhouette predictor (`16×16` binary mask in `<5 ms`)
 

@@ -19,15 +19,16 @@ Given a `16×16` binary occupancy mask `mask16` (`K` active patches, `D = 256 - 
 
 ---
 
-## 2. Porting to `sd-cpp-rdflow` (`ggml-vulkan`)
+## 2. Porting to `sd-cpp-rdflow` (`ggml-vulkan`) — Implemented
 
-In `stable-diffusion.cpp` (`rd-flow-64` branch):
+Implemented in [patches/sd-cpp-rdflow-maskpool.patch](patches/sd-cpp-rdflow-maskpool.patch) (`rd_flow.hpp` + `rd_flow_sampler.hpp`) and verified on AMD BC-250 (`RADV GFX1013` Vulkan):
 
-- `keep_idx` and `drop_idx` are 1D `GGML_TYPE_I32` index tensors of length `K` and `D`.
-- **Gather**: `ggml_get_rows(ctx, hc, keep_idx)` gives `[dc, K, B]`.
-- **Pool**: `ggml_get_rows(ctx, hc, drop_idx)` → `ggml_mean` (or matrix multiply by a `[D, 1]` constant `1/D` vector) gives `[dc, 1, B]`.
-- **RoPE**: Precompute `cos/sin` tables for `[nan_S, xy_keep, nan_1]` on CPU once when the mask locks at Step 4.
-- **Scatter**: Build a single `[256]` index map `scatter_map` where `scatter_map[keep_idx[i]] = i` and `scatter_map[drop_idx[j]] = K` (pointing all dropped positions at the pooled BG token at index `K`!). Then a **single `ggml_get_rows(ctx, out_img, scatter_map)`** reconstructs the full `[dc, 256, B]` tensor in one GPU op with zero scatter kernel needed!
+- `keep_idx` and `drop_idx` are `[K, B]` and `[D, B]` `GGML_TYPE_I32` index tensors.
+- **Gather**: `ggml_get_rows(g, mc_mod, core_keep_idx)` gives `[dc, K, B]`.
+- **Pool**: `ggml_get_rows(g, mc_mod, core_drop_idx)` → `ggml_cont(g, ggml_transpose(g, hc_drop))` (`[D, dc, B]`) → `ggml_mul_mat(g, hc_dropT, core_bg_weights)` (with `[D, 1, B]` constant `1/D`) gives `[dc, 1, B]` natively on all ggml backends.
+- **RoPE**: `make_sparse_core_rope` builds `[leading (no-pos), keep_idx (x, y), bg_tok (no-pos)]` on CPU when the silhouette locks at Step `warmup + 1`.
+- **Scatter**: Build a single `[256, B]` index map `scatter_map` where `scatter_map[keep_idx[i]] = i` and `scatter_map[drop_idx[j]] = K` (pointing all dropped positions at the pooled BG token at index `K`!). Then a **single `ggml_get_rows(g, out_img, core_scatter_idx)`** reconstructs the full `[dc, 256, B]` tensor in one GPU op with zero scatter kernel needed!
+- **Runtime controls**: `RD_FLOW_MASKPOOL=1`, `RD_FLOW_MASKPOOL_WARMUP=4`, `RD_FLOW_MASKPOOL_TAIL=2`, `RD_FLOW_MASKPOOL_THRESH=-0.6`, `RD_FLOW_MASKPOOL_DIL=1`.
 
 > **Trick**: Using `ggml_get_rows(out_img, scatter_map)` avoids needing a `scatter_add` Vulkan shader — every dropped index simply reads row `K` (the pooled BG token)!
 

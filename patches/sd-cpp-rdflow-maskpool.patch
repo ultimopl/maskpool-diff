@@ -1,0 +1,284 @@
+--- src/model/diffusion/rd_flow.hpp.pre-maskpool	2026-12-13 18:51:59.372409494 -0300
++++ src/model/diffusion/rd_flow.hpp	2026-12-13 18:54:10.269512010 -0300
+@@ -201,6 +201,27 @@
+         return make_rope_cos_sin(head_dim, theta, positions, use_pos);
+     }
+ 
++    // Sparse core rope: S leading (no pos) + K active image tokens + 1 pooled BG token (no pos).
++    inline std::pair<sd::Tensor<float>, sd::Tensor<float>> make_sparse_core_rope(
++        int head_dim, float theta, int64_t n_leading, int64_t nc, const std::vector<int32_t>& keep_idx) {
++        std::vector<std::pair<float, float>> positions;
++        std::vector<char> use_pos;
++        const size_t total = (size_t)n_leading + keep_idx.size() + 1;
++        positions.reserve(total);
++        use_pos.reserve(total);
++        for (int64_t i = 0; i < n_leading; ++i) {
++            positions.emplace_back(0.f, 0.f);
++            use_pos.push_back(0);
++        }
++        for (int32_t idx : keep_idx) {
++            positions.emplace_back((float)(idx % nc), (float)(idx / nc));
++            use_pos.push_back(1);
++        }
++        positions.emplace_back(0.f, 0.f);
++        use_pos.push_back(0);
++        return make_rope_cos_sin(head_dim, theta, positions, use_pos);
++    }
++
+     // Shifted-window gather order: output slot = win*(w*w) + tok, win = yo*nw+xo,
+     // tok = yi*w+xi; source token = ((Y+shift)%n)*n + ((X+shift)%n).
+     inline std::vector<int32_t> window_perm(int n, int w, int shift) {
+@@ -598,9 +619,13 @@
+         ggml_tensor* txt_key_mask  = nullptr;  // [1 + L, 1, n_head * B, 1] additive
+         ggml_tensor* text_kept     = nullptr;  // [1, 1, B] 0 when the whole text row is dropped
+         ggml_tensor* core_key_mask = nullptr;  // [S + nc*nc, 1, n_head * B, 1] additive
+-        ggml_tensor* core_cos      = nullptr;  // [head_dim/2, 1, S + nc*nc, 1]
+-        ggml_tensor* core_sin      = nullptr;
+-        ggml_tensor* merge64       = nullptr;  // [size*size, B] i32 gather order
++        ggml_tensor* core_cos         = nullptr;  // [head_dim/2, 1, S + n_img, 1]
++        ggml_tensor* core_sin         = nullptr;
++        ggml_tensor* core_keep_idx    = nullptr;  // [K, B] i32 (optional MaskPool-Diff)
++        ggml_tensor* core_drop_idx    = nullptr;  // [D, B] i32
++        ggml_tensor* core_bg_weights  = nullptr;  // [D, 1, B] f32 = 1/D
++        ggml_tensor* core_scatter_idx = nullptr;  // [nc*nc, B] i32
++        ggml_tensor* merge64          = nullptr;  // [size*size, B] i32 gather order
+         ggml_tensor* merge32       = nullptr;
+         ggml_tensor* split64       = nullptr;  // inverse of merge64
+         ggml_tensor* split32       = nullptr;
+@@ -810,15 +835,35 @@
+                 auto pt    = lin("pal_tok")->forward(ctx, e);
+                 tok        = ggml_concat(g, tok, ggml_add(g, pt, modality(ctx, 3)), 1);
+             }
+-            tok = ggml_concat(g, tok, ggml_add(g, mc, modality(ctx, 2)), 1);
++            auto mc_mod            = ggml_add(g, mc, modality(ctx, 2));
++            const bool sparse_core = in.core_keep_idx != nullptr && in.core_drop_idx != nullptr &&
++                                     in.core_bg_weights != nullptr && in.core_scatter_idx != nullptr;
++            if (sparse_core) {
++                auto hc_keep  = ggml_get_rows(g, mc_mod, in.core_keep_idx);     // [dc, K, B]
++                auto hc_drop  = ggml_get_rows(g, mc_mod, in.core_drop_idx);     // [dc, D, B]
++                auto hc_dropT = ggml_cont(g, ggml_transpose(g, hc_drop));       // [D, dc, B]
++                auto bg_tok   = ggml_mul_mat(g, hc_dropT, in.core_bg_weights);  // [dc, 1, B]
++                auto img_toks = ggml_concat(g, hc_keep, bg_tok, 1);             // [dc, K + 1, B]
++                tok           = ggml_concat(g, tok, img_toks, 1);
++            } else {
++                tok = ggml_concat(g, tok, mc_mod, 1);
++            }
+             auto core_mod = ggml_reshape_3d(g, lin("core_ada")->forward(ctx, ggml_silu(g, c)), cfg.dc, 6, B);
+             for (int i = 0; i < cfg.depth_core; ++i) {
+                 auto blk = std::dynamic_pointer_cast<RDBlock>(blocks["core." + std::to_string(i)]);
+                 tok      = blk->forward(ctx, tok, core_mod, [&](ggml_tensor* h) { return attn_joint(ctx, blk.get(), h, in.core_cos, in.core_sin, in.core_key_mask); }, 0);
+             }
+             const int64_t S = cfg.n_registers + 1 + in.n_text + in.n_pal;
+-            GGML_ASSERT(tok->ne[1] == S + nc * nc);
+-            auto hc = ggml_ext_slice(ctx, tok, 1, S, S + nc * nc);
++            ggml_tensor* hc = nullptr;
++            if (sparse_core) {
++                const int64_t n_img_sp = in.core_keep_idx->ne[0] + 1;
++                GGML_ASSERT(tok->ne[1] == S + n_img_sp);
++                auto out_img = ggml_cont(g, ggml_ext_slice(ctx, tok, 1, S, S + n_img_sp));
++                hc           = ggml_get_rows(g, out_img, in.core_scatter_idx);  // [dc, nc*nc, B]
++            } else {
++                GGML_ASSERT(tok->ne[1] == S + nc * nc);
++                hc = ggml_ext_slice(ctx, tok, 1, S, S + nc * nc);
++            }
+ 
+             // 6. up levels with skips
+             auto sp1 = lin("split1")->forward(ctx, hc);
+@@ -881,8 +926,11 @@
+             int bg_mode        = 2;  // 1 opaque, 2 transparent
+             int style          = 0;
+             int source         = 6;
+-            int attrs[4]       = {0, 0, 0, 0};
+-            bool want_features = false;
++            int attrs[4]                               = {0, 0, 0, 0};
++            bool want_features                         = false;
++            const std::vector<int32_t>* sparse_keep    = nullptr;
++            const std::vector<int32_t>* sparse_drop    = nullptr;
++            const std::vector<int32_t>* sparse_scatter = nullptr;
+         };
+ 
+         struct Prediction {
+@@ -1029,9 +1077,10 @@
+         sd::Tensor<float> core_key_mask(const Request& req,
+                                         int64_t batch,
+                                         int64_t leading,
+-                                        const std::vector<float>& mask_all) {
++                                        const std::vector<float>& mask_all,
++                                        int64_t n_img = -1) {
+             const int64_t nc   = config.nc();
+-            const int64_t keys = leading + nc * nc;
++            const int64_t keys = leading + (n_img > 0 ? n_img : nc * nc);
+             const int64_t rows = 1 + req.text_mask->shape()[0];
+             std::vector<float> valid((size_t)keys * (size_t)batch, 1.f);
+             for (int64_t b = 0; b < batch; ++b) {
+@@ -1140,7 +1189,10 @@
+             for (int j = 0; j < 4; ++j) {
+                 s.request.attrs[j] = src.attrs[j];
+             }
+-            s.request.want_features = src.want_features;
++            s.request.want_features  = src.want_features;
++            s.request.sparse_keep    = src.sparse_keep;
++            s.request.sparse_drop    = src.sparse_drop;
++            s.request.sparse_scatter = src.sparse_scatter;
+             if (src.self_cond != nullptr) {
+                 s.self_cond         = slice_batch(*src.self_cond, b);
+                 s.request.self_cond = &s.self_cond;
+@@ -1187,8 +1239,28 @@
+                 pal_valid = *request.pal.valid;
+ 
+             const int64_t leading = config.n_registers + 1 + request.text_mask->shape()[0] + (has_pal ? request.pal.P : 0);
+-            auto rope             = core_rope(leading);
+-            auto key_mask         = core_key_mask(request, batch, leading, mask_all);
++            const bool use_sparse = request.sparse_keep != nullptr && request.sparse_drop != nullptr &&
++                                    request.sparse_scatter != nullptr && !request.sparse_keep->empty() &&
++                                    !request.sparse_drop->empty();
++            sd::Tensor<float> sp_cos, sp_sin, sp_bg_w;
++            sd::Tensor<int32_t> sp_keep_t, sp_drop_t, sp_scatter_t;
++            std::pair<const sd::Tensor<float>*, const sd::Tensor<float>*> rope;
++            if (use_sparse) {
++                auto sp_rope = make_sparse_core_rope((int)config.head_dim, config.rope_theta, leading, config.nc(), *request.sparse_keep);
++                sp_cos       = std::move(sp_rope.first);
++                sp_sin       = std::move(sp_rope.second);
++                rope         = {&sp_cos, &sp_sin};
++                sp_keep_t    = make_index_tensor(*request.sparse_keep, batch);
++                sp_drop_t    = make_index_tensor(*request.sparse_drop, batch);
++                sp_scatter_t = make_index_tensor(*request.sparse_scatter, batch);
++                const int64_t D = (int64_t)request.sparse_drop->size();
++                sp_bg_w         = sd::Tensor<float>({D, 1, batch});
++                std::fill(sp_bg_w.data(), sp_bg_w.data() + sp_bg_w.numel(), 1.0f / (float)D);
++            } else {
++                rope = core_rope(leading);
++            }
++            const int64_t n_img_core = use_sparse ? ((int64_t)request.sparse_keep->size() + 1) : (config.nc() * config.nc());
++            auto key_mask            = core_key_mask(request, batch, leading, mask_all, n_img_core);
+             // make_input only records a host pointer; every input tensor has to stay
+             // alive until the graph has been computed.
+             std::vector<sd::Tensor<int32_t>> ids;
+@@ -1238,6 +1310,12 @@
+                 in.core_key_mask = make_input(key_mask);
+                 in.core_cos      = make_input(*rope.first);
+                 in.core_sin      = make_input(*rope.second);
++                if (use_sparse) {
++                    in.core_keep_idx    = make_input(sp_keep_t);
++                    in.core_drop_idx    = make_input(sp_drop_t);
++                    in.core_bg_weights  = make_input(sp_bg_w);
++                    in.core_scatter_idx = make_input(sp_scatter_t);
++                }
+                 auto tables      = hourglass_tables(batch);
+                 in.merge64       = tables.merge64;
+                 in.merge32       = tables.merge32;
+--- src/model/diffusion/rd_flow_sampler.hpp.pre-maskpool	2026-12-13 18:51:59.373409495 -0300
++++ src/model/diffusion/rd_flow_sampler.hpp	2026-12-13 18:56:47.841098696 -0300
+@@ -730,6 +730,31 @@
+ 
+         sd::Tensor<float> sc, x_hat, feats;  // self-cond, current guess, guided features
+         bool have_sc = false, have_x_hat = false, have_feats = false;
++
++        // MaskPool-Diff: zero-training auto-silhouette Pooled Sparse Core (env-controlled)
++        const bool mp_enabled = []() {
++            const char* e = getenv("RD_FLOW_MASKPOOL");
++            return e != nullptr && atoi(e) != 0;
++        }();
++        const int mp_warmup = []() {
++            const char* e = getenv("RD_FLOW_MASKPOOL_WARMUP");
++            return e != nullptr ? atoi(e) : 4;
++        }();
++        const int mp_tail = []() {
++            const char* e = getenv("RD_FLOW_MASKPOOL_TAIL");
++            return e != nullptr ? atoi(e) : 2;
++        }();
++        const float mp_thresh = []() {
++            const char* e = getenv("RD_FLOW_MASKPOOL_THRESH");
++            return e != nullptr ? (float)atof(e) : -0.6f;
++        }();
++        const int mp_dil = []() {
++            const char* e = getenv("RD_FLOW_MASKPOOL_DIL");
++            return e != nullptr ? atoi(e) : 1;
++        }();
++        bool mp_mask_built = false, mp_use_sparse = false;
++        std::vector<int32_t> mp_keep, mp_drop, mp_scatter;
++        bool mp_step_sparse = false;
+         std::vector<float> probs;  // [B][n * n][1 + P] of the most recent pointer step
+         int64_t prob_slots = 0;
+         bool have_probs    = false;
+@@ -747,6 +772,11 @@
+             req.style         = 0;
+             req.source        = p.source;
+             req.want_features = true;
++            if (mp_step_sparse) {
++                req.sparse_keep    = &mp_keep;
++                req.sparse_drop    = &mp_drop;
++                req.sparse_scatter = &mp_scatter;
++            }
+             sd::Tensor<float> rgb, valid, level;
+             sd::Tensor<int32_t> ramp;
+             if (pb != nullptr) {
+@@ -817,6 +847,56 @@
+ 
+         for (int i = 0; i < p.steps; ++i) {
+             const float t = ts[i], t2 = ts[i + 1];
++            const int step_num = i + 1;
++            mp_step_sparse     = false;
++            if (mp_enabled && have_sc && step_num > mp_warmup && step_num <= (p.steps - mp_tail)) {
++                if (!mp_mask_built) {
++                    const int nc = (int)(n / 4);
++                    std::vector<uint8_t> m((size_t)(nc * nc), 0);
++                    for (int py = 0; py < nc; ++py) {
++                        for (int px = 0; px < nc; ++px) {
++                            float mx = -1e9f;
++                            for (int64_t b = 0; b < B; ++b)
++                                for (int dy = 0; dy < 4; ++dy)
++                                    for (int dx = 0; dx < 4; ++dx)
++                                        mx = std::max(mx, sc[sd_idx(px * 4 + dx, py * 4 + dy, 3, b)]);
++                            if (mx > mp_thresh)
++                                m[(size_t)(py * nc + px)] = 1;
++                        }
++                    }
++                    for (int d = 0; d < mp_dil; ++d) {
++                        std::vector<uint8_t> next = m;
++                        for (int py = 0; py < nc; ++py)
++                            for (int px = 0; px < nc; ++px)
++                                if (m[(size_t)(py * nc + px)])
++                                    for (int dy = -1; dy <= 1; ++dy)
++                                        for (int dx = -1; dx <= 1; ++dx) {
++                                            int ny = py + dy, nx = px + dx;
++                                            if (ny >= 0 && ny < nc && nx >= 0 && nx < nc)
++                                                next[(size_t)(ny * nc + nx)] = 1;
++                                        }
++                        m = std::move(next);
++                    }
++                    mp_keep.clear();
++                    mp_drop.clear();
++                    for (int idx = 0; idx < nc * nc; ++idx) {
++                        if (m[(size_t)idx])
++                            mp_keep.push_back(idx);
++                        else
++                            mp_drop.push_back(idx);
++                    }
++                    if ((int)mp_keep.size() >= 16 && !mp_drop.empty()) {
++                        mp_scatter.assign((size_t)(nc * nc), (int32_t)mp_keep.size());
++                        for (size_t k = 0; k < mp_keep.size(); ++k)
++                            mp_scatter[(size_t)mp_keep[k]] = (int32_t)k;
++                        mp_use_sparse = true;
++                        fprintf(stderr, "[MaskPool-Diff] step %d: active core tokens %zu + 1 / %d\n",
++                                step_num, mp_keep.size(), nc * nc);
++                    }
++                    mp_mask_built = true;
++                }
++                mp_step_sparse = mp_use_sparse;
++            }
+             if (pal.empty() && t >= p.palette_at && have_x_hat) {
+                 std::vector<std::vector<RDFlowRGB>> lists((size_t)B);
+                 for (int64_t b = 0; b < B; ++b) {
+@@ -863,6 +943,11 @@
+                 req.t             = std::vector<float>((size_t)B2, t);
+                 req.text          = text_ptr;
+                 req.text_mask     = &mask2;
++                if (mp_step_sparse) {
++                    req.sparse_keep    = &mp_keep;
++                    req.sparse_drop    = &mp_drop;
++                    req.sparse_scatter = &mp_scatter;
++                }
+                 req.self_cond     = have_sc ? &sc2 : nullptr;
+                 req.bg_mode       = p.bg_mode;
+                 req.style         = 0;
