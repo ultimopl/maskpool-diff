@@ -1,0 +1,293 @@
+--- src/model/diffusion/qwen_image.hpp.pre-maskpool	2026-12-13 19:17:35.061546832 -0300
++++ src/model/diffusion/qwen_image.hpp	2026-12-13 19:33:13.778459551 -0300
+@@ -499,7 +499,14 @@
+                              ggml_tensor* context,
+                              ggml_tensor* pe,
+                              std::vector<ggml_tensor*> ref_latents = {},
+-                             ggml_tensor* modulate_index           = nullptr) {
++                             ggml_tensor* modulate_index           = nullptr,
++                             ggml_tensor* sparse_keep              = nullptr,
++                             ggml_tensor* sparse_drop              = nullptr,
++                             ggml_tensor* sparse_bg_w              = nullptr,
++                             ggml_tensor* sparse_scatter           = nullptr,
++                             ggml_tensor* sparse_keep_mask         = nullptr,
++                             ggml_tensor* sparse_drop_mask         = nullptr,
++                             float sparse_inv_sigma                = 1.0f) {
+             // Forward pass of DiT.
+             // x: [N, C, H, W] or [N*C, T, H, W]
+             // timestep: [N,]
+@@ -528,10 +535,28 @@
+                 return DiT::patchify_3d(ctx, input, 1, config.patch_size, config.patch_size, N);
+             };
+ 
+-            auto img           = patchify_input(x);
+-            int64_t img_tokens = img->ne[1];
+-
+-            if (ref_latents.size() > 0) {
++            auto img               = patchify_input(x);
++            auto img_orig          = img;
++            ggml_tensor* ref_orig  = nullptr;
++            int64_t img_tokens     = img->ne[1];
++            const bool use_sparse  = sparse_keep != nullptr && sparse_drop != nullptr &&
++                                     sparse_bg_w != nullptr && sparse_scatter != nullptr &&
++                                     ref_latents.size() == 1;
++
++            if (use_sparse) {
++                auto g        = ctx->ggml_ctx;
++                ref_orig      = patchify_input(ref_latents[0]);
++                auto pool_tok = [&](ggml_tensor* t) -> ggml_tensor* {
++                    auto keep  = ggml_get_rows(g, t, sparse_keep);
++                    auto drop  = ggml_get_rows(g, t, sparse_drop);
++                    auto dropT = ggml_cont(g, ggml_transpose(g, drop));
++                    auto bg    = ggml_mul_mat(g, dropT, sparse_bg_w);
++                    return ggml_concat(g, keep, bg, 1);
++                };
++                auto img_sp = pool_tok(img_orig);
++                auto ref_sp = pool_tok(ref_orig);
++                img         = ggml_concat(g, img_sp, ref_sp, 1);
++            } else if (ref_latents.size() > 0) {
+                 for (ggml_tensor* ref : ref_latents) {
+                     ref = patchify_input(ref);
+                     img = ggml_concat(ctx->ggml_ctx, img, ref, 1);
+@@ -540,7 +565,16 @@
+ 
+             auto out = forward_orig(ctx, img, timestep, addition_t_cond, context, pe, modulate_index);  // [N, h_len*w_len, ph*pw*C]
+ 
+-            if (out->ne[1] > img_tokens) {
++            if (use_sparse) {
++                auto g             = ctx->ggml_ctx;
++                const int64_t n_sp = sparse_keep->ne[0] + 1;
++                auto out_sp        = ggml_cont(g, ggml_ext_slice(ctx, out, 1, 0, n_sp));
++                out                = ggml_get_rows(g, out_sp, sparse_scatter);
++                if (sparse_keep_mask != nullptr && sparse_drop_mask != nullptr && ref_orig != nullptr) {
++                    auto v_bg = ggml_scale(g, ggml_sub(g, img_orig, ref_orig), sparse_inv_sigma);
++                    out       = ggml_add(g, ggml_mul(g, out, sparse_keep_mask), ggml_mul(g, v_bg, sparse_drop_mask));
++                }
++            } else if (out->ne[1] > img_tokens) {
+                 out = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, out, 0, 2, 1, 3));  // [num_tokens, N, C * patch_size * patch_size]
+                 out = ggml_view_3d(ctx->ggml_ctx, out, out->ne[0], out->ne[1], img_tokens, out->nb[1], out->nb[2], 0);
+                 out = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, out, 0, 2, 1, 3));  // [N, h*w, C * patch_size * patch_size]
+@@ -570,6 +604,8 @@
+         QwenImageModel qwen_image;
+         std::vector<float> modulate_index_vec;
+         std::vector<int32_t> additional_t_cond_vec;
++        sd::Tensor<float> mp_pe_, mp_bg_w_, mp_keep_mask_, mp_drop_mask_;
++        sd::Tensor<int32_t> mp_keep_t_, mp_drop_t_, mp_scatter_t_;
+         SDVersion version;
+ 
+         QwenImageRunner(ggml_backend_t backend,
+@@ -642,7 +678,7 @@
+             pe_key.add_shape(x).add_shape(context).add(config.theta).add(config.axes_dim).add(config.axes_dim_sum);
+             pe_key.add(circular_x_enabled).add(circular_y_enabled).add(time_len).add(batch_size).add(config.patch_size);
+             pe_key.add_shapes(ref_latents).add(ref_index_mode);
+-            auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
++            const auto& full_pe = pe_cache_.get_or_create(pe_key, [&]() {
+                 auto pe_vec = finish_rope_pe(Rope::gen_qwen_image_pe(time_len,
+                                                                      static_cast<int>(x->ne[1]),
+                                                                      static_cast<int>(x->ne[0]),
+@@ -655,27 +691,174 @@
+                                                                      config.axes_dim));
+                 int pos_len = static_cast<int>(pe_vec.size() / config.axes_dim_sum / 2);
+                 return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, pos_len}, std::move(pe_vec));
+-            }));
++            });
+ 
+-            ggml_tensor* modulate_index = nullptr;
+-            if (config.zero_cond_t) {
+-                modulate_index_vec.clear();
++            // MaskPool-Diff: known-background token pooling for Qwen-Image-Edit (env-controlled)
++            const bool mp_enabled = []() {
++                const char* e = getenv("QWEN_MASKPOOL");
++                return e != nullptr && atoi(e) != 0;
++            }();
++            const float mp_thresh = []() {
++                const char* e = getenv("QWEN_MASKPOOL_THRESH");
++                return e != nullptr ? (float)atof(e) : 0.25f;
++            }();
++            const int mp_dil = []() {
++                const char* e = getenv("QWEN_MASKPOOL_DIL");
++                return e != nullptr ? atoi(e) : 2;
++            }();
++            const float mp_min_t = []() {
++                const char* e = getenv("QWEN_MASKPOOL_MIN_T");
++                return e != nullptr ? (float)atof(e) : 0.0f;
++            }();
++
++            bool use_sparse             = false;
++            ggml_tensor* sparse_keep    = nullptr;
++            ggml_tensor* sparse_drop    = nullptr;
++            ggml_tensor* sparse_bg_w    = nullptr;
++            ggml_tensor* sparse_scatter   = nullptr;
++            ggml_tensor* sparse_keep_mask = nullptr;
++            ggml_tensor* sparse_drop_mask = nullptr;
++            float sparse_inv_sigma        = 1.0f;
++            ggml_tensor* pe               = nullptr;
++            int64_t sp_n_img              = 0;
++
++            const float cur_t = timesteps_tensor.numel() > 0 ? timesteps_tensor[0] : 1000.f;
++            if (mp_enabled && cur_t >= mp_min_t && !ref_latents_tensor.empty() && ref_latents_tensor.size() == 1 &&
++                time_len == 1 && batch_size == 1 &&
++                ref_latents_tensor[0].shape()[0] == x->ne[0] && ref_latents_tensor[0].shape()[1] == x->ne[1] &&
++                (x->ne[0] % config.patch_size == 0) && (x->ne[1] % config.patch_size == 0)) {
++                const auto& ref_t  = ref_latents_tensor[0];
++                const int64_t W    = ref_t.shape()[0];
++                const int64_t H    = ref_t.shape()[1];
++                const int64_t C    = ref_t.shape()[2];
++                const int64_t ps   = config.patch_size;
++                const int64_t wlen = W / ps;
++                const int64_t hlen = H / ps;
++                const int64_t ntok = wlen * hlen;
++                const float* rdata = ref_t.data();
++
++                std::vector<uint8_t> mask((size_t)ntok, 0);
++                for (int64_t py = 0; py < hlen; ++py) {
++                    for (int64_t px = 0; px < wlen; ++px) {
++                        double sse = 0.0;
++                        for (int64_t c = 0; c < C; ++c) {
++                            for (int64_t dy = 0; dy < ps; ++dy) {
++                                for (int64_t dx = 0; dx < ps; ++dx) {
++                                    float v  = rdata[(px * ps + dx) + W * ((py * ps + dy) + H * c)];
++                                    float v0 = rdata[dx + W * (dy + H * c)];
++                                    double d = (double)v - (double)v0;
++                                    sse += d * d;
++                                }
++                            }
++                        }
++                        if ((float)std::sqrt(sse / (double)(C * ps * ps)) > mp_thresh) {
++                            mask[(size_t)(py * wlen + px)] = 1;
++                        }
++                    }
++                }
++                for (int d = 0; d < mp_dil; ++d) {
++                    std::vector<uint8_t> next = mask;
++                    for (int64_t py = 0; py < hlen; ++py)
++                        for (int64_t px = 0; px < wlen; ++px)
++                            if (mask[(size_t)(py * wlen + px)])
++                                for (int dy = -1; dy <= 1; ++dy)
++                                    for (int dx = -1; dx <= 1; ++dx) {
++                                        int64_t ny = py + dy, nx = px + dx;
++                                        if (ny >= 0 && ny < hlen && nx >= 0 && nx < wlen)
++                                            next[(size_t)(ny * wlen + nx)] = 1;
++                                    }
++                    mask = std::move(next);
++                }
+ 
+-                int64_t h_len          = ((x->ne[1] + (config.patch_size / 2)) / config.patch_size);
+-                int64_t w_len          = ((x->ne[0] + (config.patch_size / 2)) / config.patch_size);
+-                int64_t num_img_tokens = h_len * w_len;
++                std::vector<int32_t> keep_idx, drop_idx;
++                keep_idx.reserve((size_t)ntok);
++                drop_idx.reserve((size_t)ntok);
++                for (int64_t idx = 0; idx < ntok; ++idx) {
++                    if (mask[(size_t)idx])
++                        keep_idx.push_back((int32_t)idx);
++                    else
++                        drop_idx.push_back((int32_t)idx);
++                }
+ 
+-                modulate_index_vec.insert(modulate_index_vec.end(), num_img_tokens, 0.f);
+-                int64_t num_ref_img_tokens = 0;
+-                for (ggml_tensor* ref : ref_latents) {
+-                    int64_t h_len = ((ref->ne[1] + (config.patch_size / 2)) / config.patch_size);
+-                    int64_t w_len = ((ref->ne[0] + (config.patch_size / 2)) / config.patch_size);
++                if (keep_idx.size() >= 16 && drop_idx.size() >= 16) {
++                    const int64_t K     = (int64_t)keep_idx.size();
++                    const int64_t D     = (int64_t)drop_idx.size();
++                    const int64_t n_txt = context->ne[1];
++                    sp_n_img            = K + 1;
++
++                    std::vector<int32_t> scatter_idx((size_t)ntok, (int32_t)K);
++                    for (int64_t k = 0; k < K; ++k)
++                        scatter_idx[(size_t)keep_idx[(size_t)k]] = (int32_t)k;
++
++                    mp_keep_t_    = sd::Tensor<int32_t>({K, 1}, keep_idx);
++                    mp_drop_t_    = sd::Tensor<int32_t>({D, 1}, drop_idx);
++                    mp_scatter_t_ = sd::Tensor<int32_t>({ntok, 1}, scatter_idx);
++                    mp_bg_w_      = sd::Tensor<float>({D, 1, 1});
++                    std::fill(mp_bg_w_.data(), mp_bg_w_.data() + D, 1.0f / (float)D);
++                    mp_keep_mask_ = sd::Tensor<float>({1, ntok, 1});
++                    mp_drop_mask_ = sd::Tensor<float>({1, ntok, 1});
++                    for (int64_t idx = 0; idx < ntok; ++idx) {
++                        mp_keep_mask_[idx] = mask[(size_t)idx] ? 1.0f : 0.0f;
++                        mp_drop_mask_[idx] = mask[(size_t)idx] ? 0.0f : 1.0f;
++                    }
++                    sparse_inv_sigma = 1.0f / std::max(cur_t / 1000.0f, 1e-4f);
+ 
+-                    num_ref_img_tokens += h_len * w_len;
++                    const int64_t pe_stride = 2 * config.axes_dim_sum;
++                    const int64_t sp_pos    = n_txt + 2 * sp_n_img;
++                    mp_pe_                  = sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, sp_pos});
++                    const float* fpe        = full_pe.data();
++                    float* dpe              = mp_pe_.data();
++                    auto copy_pos           = [&](int64_t dst_p, int64_t src_p) {
++                        std::memcpy(dpe + dst_p * pe_stride, fpe + src_p * pe_stride, sizeof(float) * (size_t)pe_stride);
++                    };
++                    for (int64_t i = 0; i < n_txt; ++i)
++                        copy_pos(i, i);
++                    for (int64_t k = 0; k < K; ++k)
++                        copy_pos(n_txt + k, n_txt + keep_idx[(size_t)k]);
++                    copy_pos(n_txt + K, n_txt + drop_idx[0]);
++                    for (int64_t k = 0; k < K; ++k)
++                        copy_pos(n_txt + sp_n_img + k, n_txt + ntok + keep_idx[(size_t)k]);
++                    copy_pos(n_txt + sp_n_img + K, n_txt + ntok + drop_idx[0]);
++
++                    pe             = make_input(mp_pe_);
++                    sparse_keep    = make_input(mp_keep_t_);
++                    sparse_drop    = make_input(mp_drop_t_);
++                    sparse_bg_w    = make_input(mp_bg_w_);
++                    sparse_scatter   = make_input(mp_scatter_t_);
++                    sparse_keep_mask = make_input(mp_keep_mask_);
++                    sparse_drop_mask = make_input(mp_drop_mask_);
++                    use_sparse       = true;
++                    LOG_INFO("[MaskPool-Diff Qwen] t=%.1f active=%lld + 1 / %lld tokens per image (%.1f%% kept)",
++                             cur_t, (long long)K, (long long)ntok, 100.0 * (double)(K + 1) / (double)ntok);
+                 }
++            }
++            if (!use_sparse) {
++                pe = make_input(full_pe);
++            }
++
++            ggml_tensor* modulate_index = nullptr;
++            if (config.zero_cond_t) {
++                modulate_index_vec.clear();
++                if (use_sparse) {
++                    modulate_index_vec.insert(modulate_index_vec.end(), sp_n_img, 0.f);
++                    modulate_index_vec.insert(modulate_index_vec.end(), sp_n_img, 1.f);
++                } else {
++                    int64_t h_len          = ((x->ne[1] + (config.patch_size / 2)) / config.patch_size);
++                    int64_t w_len          = ((x->ne[0] + (config.patch_size / 2)) / config.patch_size);
++                    int64_t num_img_tokens = h_len * w_len;
++
++                    modulate_index_vec.insert(modulate_index_vec.end(), num_img_tokens, 0.f);
++                    int64_t num_ref_img_tokens = 0;
++                    for (ggml_tensor* ref : ref_latents) {
++                        int64_t h_len = ((ref->ne[1] + (config.patch_size / 2)) / config.patch_size);
++                        int64_t w_len = ((ref->ne[0] + (config.patch_size / 2)) / config.patch_size);
+ 
+-                if (num_ref_img_tokens > 0) {
+-                    modulate_index_vec.insert(modulate_index_vec.end(), num_ref_img_tokens, 1.f);
++                        num_ref_img_tokens += h_len * w_len;
++                    }
++
++                    if (num_ref_img_tokens > 0) {
++                        modulate_index_vec.insert(modulate_index_vec.end(), num_ref_img_tokens, 1.f);
++                    }
+                 }
+ 
+                 modulate_index = ggml_new_tensor_1d(compute_ctx, GGML_TYPE_F32, modulate_index_vec.size());
+@@ -691,7 +874,14 @@
+                                                   context,
+                                                   pe,
+                                                   ref_latents,
+-                                                  modulate_index);
++                                                  modulate_index,
++                                                  sparse_keep,
++                                                  sparse_drop,
++                                                  sparse_bg_w,
++                                                  sparse_scatter,
++                                                  sparse_keep_mask,
++                                                  sparse_drop_mask,
++                                                  sparse_inv_sigma);
+ 
+             ggml_build_forward_expand(gf, out);
+ 

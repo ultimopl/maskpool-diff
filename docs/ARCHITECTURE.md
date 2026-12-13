@@ -34,8 +34,12 @@ Implemented in [patches/sd-cpp-rdflow-maskpool.patch](patches/sd-cpp-rdflow-mask
 
 ---
 
-## 3. Porting to `Qwen-Image-Edit` (`qwen_image.hpp` in `stable-diffusion.cpp`)
+## 3. Porting to `Qwen-Image-Edit` (`qwen_image.hpp` in `stable-diffusion.cpp`) — Implemented
+
+Implemented in [patches/sd-cpp-qwen-image-maskpool.patch](patches/sd-cpp-qwen-image-maskpool.patch) and verified on AMD BC-250 (`RADV GFX1013` Vulkan, **1.93× per-step speedup**: `8.24 s/it → 4.27 s/it`):
 
 - `Qwen-Image-Edit` runs 60 MMDiT blocks over `[text, target_latents (H/16 * W/16), ref_latents (H/16 * W/16)]`.
-- Since the reference image is known at **Step 0**, detect solid-color background patches on the reference image (dilated by 1 latent patch = 16px) to produce `keep_idx` and `drop_idx` before Step 1.
-- Apply the exact same **Gather + 1 Pooled BG Token** to *both* `target_latents` and `ref_latents`, run all 60 MMDiT blocks on the compact sequence, and reconstruct with `ggml_get_rows(..., scatter_map)` before the final linear projection and VAE decode.
+- Since `ref_latents[0]` is known at **Step 0**, detect uniform background patches directly in latent space (RMS distance to corner patch `(0, 0)` ≤ `QWEN_MASKPOOL_THRESH`, default `0.25`, dilated by `QWEN_MASKPOOL_DIL`, default `2` patches = 32 px).
+- Apply **Gather + 1 Pooled BG Token** to *both* `target_latents` and `ref_latents`, slice `pe` and `modulate_index` to `[n_txt, K+1, K+1]`, and run all 60 MMDiT blocks on the compact sequence.
+- **Velocity-prediction detail**: Because `Qwen-Image-Edit` predicts flow velocity `v = (x_t - x_0) / sigma` (not clean `x_0`), dropped background pixels have independent per-pixel Gaussian noise. After scattering active outputs via `ggml_get_rows(..., scatter_map)`, substitute the exact analytic background velocity `v_bg = (img_orig - ref_orig) / sigma` on dropped patches, guaranteeing exact zero-noise preservation of the reference background at `sigma = 0`.
+- **Runtime controls**: `QWEN_MASKPOOL=1`, `QWEN_MASKPOOL_THRESH=0.25`, `QWEN_MASKPOOL_DIL=2`, `QWEN_MASKPOOL_MIN_T=0`.
