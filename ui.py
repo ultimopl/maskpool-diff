@@ -19,6 +19,7 @@ from experiments.rdflow_sparse_bench import make_auto_sparse_forward
 
 PIPE = None
 ORIG_FORWARD = None
+PREDICTOR = None
 
 HTML = r"""<!DOCTYPE html>
 <html lang="en">
@@ -41,6 +42,12 @@ HTML = r"""<!DOCTYPE html>
   .layer-bar { display:grid; grid-template-columns: repeat(16, 1fr); gap:3px; margin-top:4px; }
   .layer-cell { height:20px; border-radius:4px; background:var(--dense); display:flex; align-items:center; justify-content:center; font-size:9px; font-family:monospace; color:#fff; opacity:0.85; }
   .layer-cell.masked { background:var(--accent); color:#111; font-weight:700; opacity:1; }
+  select { background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:7px 8px; font-size:12.5px; width:100%; }
+  .bw-grid { display:grid; grid-template-columns: repeat(16, 1fr); gap:1px; background:#090b10; padding:3px; border-radius:6px; border:1px solid var(--border); user-select:none; }
+  .bw-cell { aspect-ratio:1; background:#141824; cursor:crosshair; }
+  .bw-cell.on { background:#ffffff; }
+  .mini-row { display:flex; gap:6px; }
+  .mini-btn { flex:1; background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:4px 6px; font-size:11px; cursor:pointer; }
   .btn { background:var(--accent); color:#111; border:none; border-radius:8px; padding:10px 14px; font-weight:700; cursor:pointer; width:100%; font-size:13.5px; }
   .btn:disabled { opacity:0.5; cursor:not-allowed; }
   .compare { display:grid; grid-template-columns: 1fr 1fr; gap:14px; }
@@ -77,6 +84,24 @@ HTML = r"""<!DOCTYPE html>
       <input id="warmup" type="range" min="1" max="12" step="1" value="4" />
       <div class="row"><span>Tail Dense Steps (Sharpen)</span><span id="tlVal" class="badge">2</span></div>
       <input id="tail" type="range" min="0" max="8" step="1" value="2" />
+    </div>
+
+    <div class="sec">
+      <div class="row"><span>Mask Source</span></div>
+      <select id="maskMode">
+        <option value="auto">Auto-Silhouette (Warmup Steps)</option>
+        <option value="bw">B/W Binary Mask (Step 1, No Warmup)</option>
+        <option value="predict">Stage-1 Micro Predictor (&lt;1 ms, Step 1)</option>
+      </select>
+      <div id="bwWrap" style="display:none; flex-direction:column; gap:6px; margin-top:4px;">
+        <div class="row" style="font-size:11px;"><span>Paint 16×16 B/W Silhouette (White = Active)</span><span id="bwCount" class="badge">0/256</span></div>
+        <div class="bw-grid" id="bwGrid"></div>
+        <div class="mini-row">
+          <button type="button" class="mini-btn" id="presetChar">Character</button>
+          <button type="button" class="mini-btn" id="presetSword">Sword</button>
+          <button type="button" class="mini-btn" id="presetClear">Clear</button>
+        </div>
+      </div>
     </div>
 
     <div class="sec">
@@ -135,6 +160,36 @@ function updateBar() {
 });
 updateBar();
 
+const bwMask = new Array(256).fill(0);
+let painting = 0;
+function renderBw() {
+  const grid = document.getElementById("bwGrid");
+  grid.innerHTML = "";
+  let on = 0;
+  for (let i = 0; i < 256; i++) {
+    if (bwMask[i]) on++;
+    const c = document.createElement("div");
+    c.className = "bw-cell" + (bwMask[i] ? " on" : "");
+    c.onmousedown = () => { painting = bwMask[i] ? -1 : 1; bwMask[i] = painting > 0 ? 1 : 0; renderBw(); };
+    c.onmouseenter = () => { if (painting) { bwMask[i] = painting > 0 ? 1 : 0; renderBw(); } };
+    grid.appendChild(c);
+  }
+  document.getElementById("bwCount").textContent = on + "/256";
+}
+window.addEventListener("mouseup", () => { painting = 0; });
+function setPreset(fn) {
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) bwMask[y * 16 + x] = fn(x, y) ? 1 : 0;
+  renderBw();
+}
+document.getElementById("presetChar").onclick = () => setPreset((x, y) => x >= 5 && x <= 10 && y >= 1 && y <= 14);
+document.getElementById("presetSword").onclick = () => setPreset((x, y) => (x >= 7 && x <= 8 && y >= 1 && y <= 14) || (x >= 5 && x <= 10 && y >= 11 && y <= 12));
+document.getElementById("presetClear").onclick = () => setPreset(() => false);
+setPreset((x, y) => x >= 5 && x <= 10 && y >= 1 && y <= 14);
+
+document.getElementById("maskMode").addEventListener("change", () => {
+  document.getElementById("bwWrap").style.display = document.getElementById("maskMode").value === "bw" ? "flex" : "none";
+});
+
 document.getElementById("btnRun").addEventListener("click", async () => {
   const btn = document.getElementById("btnRun");
   btn.disabled = true;
@@ -153,6 +208,8 @@ document.getElementById("btnRun").addEventListener("click", async () => {
         alphaThresh: parseFloat(document.getElementById("alphaThresh").value),
         dilation: parseInt(document.getElementById("dilation").value, 10),
         sparseWindows: document.getElementById("sparseWindows").checked,
+        maskMode: document.getElementById("maskMode").value,
+        bwMask: bwMask,
       }),
     });
     const d = await r.json();
@@ -162,7 +219,7 @@ document.getElementById("btnRun").addEventListener("click", async () => {
     document.getElementById("tDense").textContent = d.tDense + "s";
     document.getElementById("tSparse").textContent = d.tSparse + "s";
     document.getElementById("stats").textContent =
-      `Speedup: ${d.speedup}x · Active Core Tokens: ${d.activeTokens}/256 · Masked Layers: [${d.layerStart}..${d.layerEnd}) · Windows: ${d.sparseWindows ? "Sparse" : "Dense"}`;
+      `Speedup: ${d.speedup}x · Active Core Tokens: ${d.activeTokens}/256 · Mode: ${d.maskSource} · Masked Layers: [${d.layerStart}..${d.layerEnd}) · Windows: ${d.sparseWindows ? "Sparse" : "Dense"}`;
   } catch (e) {
     document.getElementById("stats").textContent = "Error: " + e.message;
   } finally {
@@ -213,6 +270,17 @@ class Handler(BaseHTTPRequestHandler):
             at = float(req.get("alphaThresh", -0.6))
             dil = int(req.get("dilation", 1))
             sw = bool(req.get("sparseWindows", True))
+            mode = req.get("maskMode", "auto")
+            init_mask = None
+            pred = None
+            if mode == "bw":
+                import torch
+                raw_m = req.get("bwMask") or [1] * 256
+                init_mask = torch.tensor(raw_m, dtype=torch.float32).view(16, 16)
+            elif mode == "predict":
+                if PREDICTOR is None:
+                    return self._send_json(400, {"error": "No Stage-1 predictor loaded (start ui.py with --silhouette-ckpt <path.pt>)"})
+                pred = PREDICTOR
 
             PIPE.read(prompt)
             PIPE.model.forward = ORIG_FORWARD
@@ -224,7 +292,7 @@ class Handler(BaseHTTPRequestHandler):
                 PIPE.model, ORIG_FORWARD,
                 steps=16, warmup_steps=wu, tail_steps=tl,
                 layer_start=ls, layer_end=le, alpha_thresh=at, dilation=dil,
-                sparse_windows=sw,
+                sparse_windows=sw, init_mask=init_mask, silhouette_predictor=pred,
             )
             PIPE.model.forward = fn
             t0 = time.perf_counter()
@@ -242,18 +310,25 @@ class Handler(BaseHTTPRequestHandler):
                 "layerStart": ls,
                 "layerEnd": le,
                 "sparseWindows": sw,
+                "maskSource": st.get("mask_source", mode),
             })
         except Exception as e:
             return self._send_json(500, {"error": str(e)})
 
 
 def main():
-    global PIPE, ORIG_FORWARD
+    global PIPE, ORIG_FORWARD, PREDICTOR
     ap = argparse.ArgumentParser()
     ap.add_argument("--rdflow-dir", default=os.path.expanduser("~/rd-flow-64"))
+    ap.add_argument("--silhouette-ckpt", default="", help="Optional Stage-1 MicroSilhouettePredictor .pt checkpoint")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8199)
     args = ap.parse_args()
+
+    if args.silhouette_ckpt:
+        from silhouette_net import MicroSilhouettePredictor
+        PREDICTOR = MicroSilhouettePredictor.load(args.silhouette_ckpt)
+        print(f"Loaded Stage-1 silhouette predictor: {args.silhouette_ckpt}")
 
     sys.path.insert(0, args.rdflow_dir)
     from rdflow.pipeline import Pipeline

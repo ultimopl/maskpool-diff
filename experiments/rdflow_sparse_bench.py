@@ -14,6 +14,11 @@ from PIL import Image
 import torch
 import torch.nn.functional as F
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from silhouette_net import MicroSilhouettePredictor, load_bw_mask16
+
 
 def _sparse_window_level(level, x, c, mask_2d, rope_tables, grid_xy):
     """Run a WindowLevel skipping empty 8x8 windows (+1 pooled BG window) and blank MLP tokens."""
@@ -96,34 +101,62 @@ def make_auto_sparse_forward(
     alpha_thresh=-0.6,
     dilation=1,
     sparse_windows=True,
+    init_mask=None,
+    silhouette_predictor=None,
+    predictor_thresh=0.5,
     state=None,
 ):
     from rdflow.layers import grid_xy, merge, split, rope_tables, timestep_embed
     from rdflow.model import CHANNELS
 
+    if isinstance(silhouette_predictor, (str, os.PathLike)):
+        silhouette_predictor = MicroSilhouettePredictor.load(silhouette_predictor)
+
+    has_step1_mask = init_mask is not None or silhouette_predictor is not None
+    eff_warmup = 0 if has_step1_mask else warmup_steps
+
     if state is None:
-        state = {"step": 0, "keep_idx": None, "drop_idx": None, "mask16": None, "mask32": None, "mask64": None}
+        state = {"step": 0, "keep_idx": None, "drop_idx": None, "mask16": None, "mask32": None, "mask64": None, "mask_source": "auto"}
+
+    def _set_mask16(mask16_dil, source_name):
+        if mask16_dil.sum() < 16:
+            mask16_dil = torch.ones_like(mask16_dil, dtype=torch.bool)
+        state["mask16"] = mask16_dil
+        state["mask32"] = F.interpolate(mask16_dil[None, None].float(), scale_factor=2, mode="nearest")[0, 0] > 0
+        state["mask64"] = F.interpolate(mask16_dil[None, None].float(), scale_factor=4, mode="nearest")[0, 0] > 0
+        state["keep_idx"] = torch.where(mask16_dil.reshape(-1))[0]
+        state["drop_idx"] = torch.where(~mask16_dil.reshape(-1))[0]
+        state["mask_source"] = source_name
 
     def auto_sparse_forward(self, x_t, t, style, source, text, text_mask, pal=None, attrs=None, sc=None, bg=None):
         state["step"] += 1
         s = state["step"]
-        if s <= warmup_steps or s > (steps - tail_steps) or sc is None or layer_start >= layer_end:
+        if s <= eff_warmup or s > (steps - tail_steps) or layer_start >= layer_end:
+            return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
+        if not has_step1_mask and sc is None:
             return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
 
         if state["keep_idx"] is None:
-            alpha_pred = sc[0, :, :, 3]
-            p16 = F.max_pool2d(alpha_pred[None, None], 4, stride=4)
-            mask16 = (p16 > alpha_thresh).float()
-            for _ in range(max(0, int(dilation))):
-                mask16 = F.max_pool2d(mask16, 3, stride=1, padding=1)
-            mask16_dil = mask16[0, 0] > 0
-            if mask16_dil.sum() < 16:
-                mask16_dil[:] = True
-            state["mask16"] = mask16_dil
-            state["mask32"] = F.interpolate(mask16_dil[None, None].float(), scale_factor=2, mode="nearest")[0, 0] > 0
-            state["mask64"] = F.interpolate(mask16_dil[None, None].float(), scale_factor=4, mode="nearest")[0, 0] > 0
-            state["keep_idx"] = torch.where(mask16_dil.reshape(-1))[0]
-            state["drop_idx"] = torch.where(~mask16_dil.reshape(-1))[0]
+            if init_mask is not None:
+                m16 = load_bw_mask16(init_mask, thresh=0.5, dilation=dilation, device=x_t.device)
+                _set_mask16(m16, "bw_mask")
+            elif silhouette_predictor is not None:
+                dropped_p = ~text_mask.any(1)
+                t_clean = torch.where(dropped_p[:, None, None], torch.zeros_like(text), text)
+                pooled_p = (t_clean * text_mask[..., None]).sum(1) / text_mask.sum(1, keepdim=True).clamp_min(1)
+                m16 = silhouette_predictor.predict_mask16(
+                    pooled_p.to(next(silhouette_predictor.parameters()).device),
+                    thresh=predictor_thresh,
+                    dilation=dilation,
+                ).to(x_t.device)
+                _set_mask16(m16, "predicted_bw")
+            else:
+                alpha_pred = sc[0, :, :, 3]
+                p16 = F.max_pool2d(alpha_pred[None, None], 4, stride=4)
+                mask16 = (p16 > alpha_thresh).float()
+                for _ in range(max(0, int(dilation))):
+                    mask16 = F.max_pool2d(mask16, 3, stride=1, padding=1)
+                _set_mask16(mask16[0, 0] > 0, "auto")
 
         keep_idx = state["keep_idx"]
         drop_idx = state["drop_idx"]
@@ -247,6 +280,8 @@ def main():
     ap.add_argument("--layer-start", type=int, default=0, help="First core layer to mask (0..15)")
     ap.add_argument("--layer-end", type=int, default=16, help="End core layer to mask (exclusive, 1..16)")
     ap.add_argument("--no-sparse-windows", action="store_true", help="Disable empty 8x8 window skipping in down0/down1/up1/up0")
+    ap.add_argument("--bw-mask", default="", help="Optional B/W binary mask PNG (white=active, black=BG); skips warmup steps")
+    ap.add_argument("--silhouette-ckpt", default="", help="Optional Stage-1 MicroSilhouettePredictor .pt checkpoint; predicts 16x16 B/W mask at Step 1")
     ap.add_argument("--out", default="out/compare.png")
     args = ap.parse_args()
 
@@ -271,6 +306,8 @@ def main():
         layer_start=args.layer_start,
         layer_end=args.layer_end,
         sparse_windows=not args.no_sparse_windows,
+        init_mask=args.bw_mask or None,
+        silhouette_predictor=args.silhouette_ckpt or None,
     )
     pipe.model.forward = sparse_fn
     t0 = time.perf_counter()

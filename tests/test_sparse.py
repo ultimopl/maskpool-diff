@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from experiments.rdflow_sparse_bench import _sparse_window_level, make_auto_sparse_forward
+from silhouette_net import MicroSilhouettePredictor, load_bw_mask16, train_predictor
 
 
 @pytest.fixture
@@ -182,3 +183,64 @@ def test_sparse_window_level_skips_empty_windows_and_pools_bg():
     assert out_full.shape == x.shape
     assert attn_batches == [4, 4]
     assert mlp_w1_tokens == [256, 256]
+
+
+def test_bw_mask_and_micro_predictor_step1_sparse(inputs, tmp_path):
+    # 1. Direct B/W binary mask (without prediction) runs sparse from Step 1 even with sc=None
+    tokens = torch.zeros(1, 256, 4)
+    seen_lens = []
+
+    def block(h, mod, attend):
+        def attention(x, xy, sin, mask):
+            seen_lens.append(x.size(1))
+            return x
+        return attend(attention, h)
+
+    identity = lambda h, *args: h
+    cfg = SimpleNamespace(attrs=False, bg_mode=False, self_cond=False, text_adapter=False,
+                          palette_tokens=False, n_registers=1, head_dim=4, rope_theta=10000, dc=4)
+    model = SimpleNamespace(
+        cfg=cfg, n0=64, n1=32, nc=16, null_text=torch.zeros(1, 4),
+        registers=torch.zeros(1, 4), modality=torch.zeros(3, 4),
+        t_mlp=identity, style=lambda _: 0, source=lambda _: 0,
+        text_pool=torch.nn.Linear(4, 4), text_proj=torch.nn.Linear(4, 4),
+        inp=lambda _: tokens, down0=identity, down1=identity, merge0=identity, merge1=identity,
+        core_ada=lambda _: torch.zeros(1, 24), core=[block],
+        split1=identity, split0=identity, skip1=lambda x: x[..., :4], skip0=lambda x: x[..., :4],
+        up1=identity, up0=identity, out_norm=identity, x_head=lambda x: x.repeat_interleave(16, 1),
+    )
+
+    bw = torch.zeros(64, 64)
+    bw[16:32, 16:32] = 1.0  # 4x4 core patches -> 6x6 = 36 with dilation=1
+    m16 = load_bw_mask16(bw, thresh=0.5, dilation=1)
+    assert int(m16.sum()) == 36
+
+    dense = Mock()
+    inputs_step1 = dict(inputs, sc=None)
+    fwd_bw, st_bw = make_auto_sparse_forward(
+        model, dense, steps=4, warmup_steps=4, tail_steps=1, dilation=1, init_mask=bw
+    )
+    fwd_bw(**inputs_step1)
+    assert dense.call_count == 0  # skipped warmup completely!
+    assert st_bw["mask_source"] == "bw_mask"
+    assert seen_lens == [3 + 36 + 1]
+
+    # 2. Stage-1 MicroSilhouettePredictor trains, saves/loads, and runs sparse from Step 1
+    torch.manual_seed(0)
+    emb = torch.tensor([[1.0, -1.0, 0.5, 0.25]])
+    target = torch.zeros(1, 16, 16)
+    target[0, 4:8, 4:8] = 1.0
+    pred = train_predictor(emb, target, hidden_dim=32, epochs=120, lr=1e-2)
+    ckpt = tmp_path / "sil.pt"
+    pred.save(ckpt)
+    loaded = MicroSilhouettePredictor.load(ckpt)
+
+    seen_lens.clear()
+    inputs_pred = dict(inputs_step1, text=emb.unsqueeze(1))
+    fwd_p, st_p = make_auto_sparse_forward(
+        model, dense, steps=4, warmup_steps=4, tail_steps=1, dilation=1, silhouette_predictor=loaded
+    )
+    fwd_p(**inputs_pred)
+    assert dense.call_count == 0
+    assert st_p["mask_source"] == "predicted_bw"
+    assert seen_lens == [3 + 36 + 1]

@@ -100,6 +100,32 @@ RD_FLOW_MASKPOOL=1 rd-flow-64 --prompt "..." --seed 42 -o out.png
 
 ![Dense vs MaskPool-Diff Vulkan C++ Comparison](results/vulkan_compare.png)
 
+### 6. Native `ggml-vulkan` C++ Port on `Qwen-Image-Edit 2511` (60-Layer MMDiT, AMD BC-250)
+On a pure 60-layer MMDiT (`512×640`, 4-step Lightning, `Q4_0`), MaskPool-Diff detects uniform background patches directly on `ref_latents[0]` at Step 0, pools dropped target and reference background tokens into **1 summary token each**, and applies exact analytic flow velocity `v_bg = (x_t - ref) / sigma` to dropped background patches (patch: [patches/sd-cpp-qwen-image-maskpool.patch](patches/sd-cpp-qwen-image-maskpool.patch)):
+
+| Mode | Active Image Tokens (per stream) | Step Speed (Steps 2–4) | Total Sampling (incl. Step 1 load) | Per-Step Speedup |
+|---|---:|---:|---:|---:|
+| **Dense Baseline** | 1280 / 1280 (100%) | 8.24 s/it | 51.76 s | 1.00× |
+| **`QWEN_MASKPOOL=1`** | **599 / 1280 (46.8%)** | **4.27 s/it** | **35.08 s** | **1.93×** |
+
+```bash
+# Enable in sd-cli / sd-server (defaults: thresh=0.25, dil=2, min_t=0)
+QWEN_MASKPOOL=1 sd-cli --diffusion-model qwen-image-edit-2511-Q4_0.gguf -r ref.png -p "..." -o out.png
+```
+
+![Reference vs Dense vs Qwen-Image-Edit MaskPool Comparison](results/qwen_maskpool_compare.png)
+
+### 7. Step-1 B/W Binary Mask (Manual & Stage-1 Micro Predictor, Zero Warmup)
+Supplying a `16×16` B/W binary mask directly (`--bw-mask`) or predicting it in **`< 1 ms`** with `MicroSilhouettePredictor` (`silhouette_net.py`, 792K params, `0.35–0.56 ms` on CPU) eliminates the 4 dense warmup steps completely (14 sparse steps + 2 dense tail steps):
+
+| Mode | Stage-1 Overhead | Active Core Tokens | Denoising Time | Speedup |
+|---|---:|---:|---:|---:|
+| **Dense Baseline (16/16)** | — | 256 / 256 (100%) | 23.02 s | 1.00× |
+| **Manual B/W Binary Mask (Step 1)** | 0.00 ms | 85 / 256 (33%) | **13.30 s** | **1.73×** |
+| **Stage-1 Micro Predictor (Step 1)** | **0.56 ms** | 83 / 256 (32%) | **13.48 s** | **1.71×** |
+
+![B/W Mask vs Dense vs Manual B/W vs Predicted B/W](results/bw_mask_compare.png)
+
 ---
 
 ## Setup and tests
@@ -150,6 +176,8 @@ Open `http://<host>:8199/` in your browser.
 | `--layer-start` | `0` | First `16×16` core Transformer block (`0..15`) to run in Pooled Sparse mode |
 | `--layer-end` | `16` | End `16×16` core Transformer block (`1..16`, exclusive) |
 | `--no-sparse-windows` | `False` | Disable pooled empty `8×8` window skipping in `down0`/`down1`/`up1`/`up0` |
+| `--bw-mask` | `""` | Path to a B/W binary mask PNG (white = active, black = BG); skips warmup steps |
+| `--silhouette-ckpt` | `""` | Path to a trained `MicroSilhouettePredictor` `.pt` checkpoint (`silhouette_net.py`); predicts `16×16` B/W mask in `<1 ms` at Step 1 |
 
 ---
 
@@ -179,8 +207,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for C++ / `ggml-vulkan` (`stabl
 - [x] Per-layer core masking sliders (`--layer-start` / `--layer-end`) & interactive web UI (`ui.py`)
 - [x] Skip empty `8×8` windows in `down0`/`down1`/`up1`/`up0` for additional speedup
 - [x] Port Pooled Sparse Core to `sd-cpp-rdflow` (`ggml-vulkan` C++)
-- [ ] Port Known-Background Token Pooling to `Qwen-Image-Edit` 60-layer MMDiT in `stable-diffusion.cpp`
-- [ ] Optional Stage-1 micro B/W silhouette predictor (`16×16` binary mask in `<5 ms`)
+- [x] Port Known-Background Token Pooling to `Qwen-Image-Edit` 60-layer MMDiT in `stable-diffusion.cpp`
+- [x] Optional Stage-1 micro B/W silhouette predictor (`16×16` binary mask in `<5 ms`) & direct B/W mask input (`silhouette_net.py`)
 
 ## License
 MIT — see [LICENSE](LICENSE).
