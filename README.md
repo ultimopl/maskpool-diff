@@ -77,7 +77,24 @@ Adding 2 dense tail steps sharpens 1px outlines on thin geometry (e.g., sword bl
 
 ---
 
+## Setup and tests
+
+With uv and Python 3.11 or newer, run these commands from the repository root.
+
+```bash
+uv sync --locked
+uv run pytest -q
+```
+
+The tests use CPU PyTorch and a small stand-in for RD Flow. They exercise
+mask selection, dense fallback, layer scheduling, pooling, and scattering
+without downloading model weights.
+
 ## Usage
+
+Image generation requires a separate RD Flow 64 checkout with its own
+dependencies and weights. The examples assume its environment is at
+`~/rd-flow-64/.venv`. The uv setup above covers the standalone tests.
 
 ### Interactive Layer & Step Playground (`ui.py`)
 Includes sliders for **Mask Start Layer (`0–15`)**, **Mask End Layer (`1–16`)**, **Warmup Dense Steps**, **Tail Dense Steps**, **Alpha Threshold**, and **Mask Border Dilation**, with a live 16-block layer visualizer and side-by-side Dense vs. MaskPool comparison:
@@ -91,12 +108,12 @@ Open `http://<host>:8199/` in your browser.
 
 ```bash
 # Recommended balanced preset (crisp 1px outlines)
-python experiments/rdflow_sparse_bench.py \
+~/rd-flow-64/.venv/bin/python experiments/rdflow_sparse_bench.py \
   --rdflow-dir ~/rd-flow-64 \
   --warmup 4 --tail 2 --layer-start 0 --layer-end 16
 
 # Mid-layer-only masking (keep first 2 & last 2 core layers dense)
-python experiments/rdflow_sparse_bench.py \
+~/rd-flow-64/.venv/bin/python experiments/rdflow_sparse_bench.py \
   --rdflow-dir ~/rd-flow-64 \
   --warmup 3 --tail 1 --layer-start 2 --layer-end 14
 ```

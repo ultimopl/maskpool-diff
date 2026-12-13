@@ -22,6 +22,7 @@ Given a `16×16` binary occupancy mask `mask16` (`K` active patches, `D = 256 - 
 ## 2. Porting to `sd-cpp-rdflow` (`ggml-vulkan`)
 
 In `stable-diffusion.cpp` (`rd-flow-64` branch):
+
 - `keep_idx` and `drop_idx` are 1D `GGML_TYPE_I32` index tensors of length `K` and `D`.
 - **Gather**: `ggml_get_rows(ctx, hc, keep_idx)` gives `[dc, K, B]`.
 - **Pool**: `ggml_get_rows(ctx, hc, drop_idx)` → `ggml_mean` (or matrix multiply by a `[D, 1]` constant `1/D` vector) gives `[dc, 1, B]`.
