@@ -15,7 +15,18 @@ import torch
 import torch.nn.functional as F
 
 
-def make_auto_sparse_forward(model, orig_forward, steps=16, warmup_steps=4, tail_steps=2, alpha_thresh=-0.6, state=None):
+def make_auto_sparse_forward(
+    model,
+    orig_forward,
+    steps=16,
+    warmup_steps=4,
+    tail_steps=2,
+    layer_start=0,
+    layer_end=16,
+    alpha_thresh=-0.6,
+    dilation=1,
+    state=None,
+):
     from rdflow.layers import grid_xy, merge, split, rope_tables, timestep_embed
     from rdflow.model import CHANNELS
 
@@ -25,14 +36,16 @@ def make_auto_sparse_forward(model, orig_forward, steps=16, warmup_steps=4, tail
     def auto_sparse_forward(self, x_t, t, style, source, text, text_mask, pal=None, attrs=None, sc=None, bg=None):
         state["step"] += 1
         s = state["step"]
-        if s <= warmup_steps or s > (steps - tail_steps) or sc is None:
+        if s <= warmup_steps or s > (steps - tail_steps) or sc is None or layer_start >= layer_end:
             return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
 
         if state["keep_idx"] is None:
             alpha_pred = sc[0, :, :, 3]
             p16 = F.max_pool2d(alpha_pred[None, None], 4, stride=4)
             mask16 = (p16 > alpha_thresh).float()
-            mask16_dil = F.max_pool2d(mask16, 3, stride=1, padding=1)[0, 0] > 0
+            for _ in range(max(0, int(dilation))):
+                mask16 = F.max_pool2d(mask16, 3, stride=1, padding=1)
+            mask16_dil = mask16[0, 0] > 0
             if mask16_dil.sum() < 16:
                 mask16_dil[:] = True
             state["keep_idx"] = torch.where(mask16_dil.reshape(-1))[0]
@@ -91,25 +104,53 @@ def make_auto_sparse_forward(model, orig_forward, steps=16, warmup_steps=4, tail
         S = R + L + Pn
 
         full_xy = grid_xy(self.nc, x_t.device)
-        hc_keep = hc_full[:, keep_idx] + self.modality[2]
-        bg_tok = hc_full[:, drop_idx].mean(dim=1, keepdim=True) + self.modality[2]
-        img_toks = torch.cat([hc_keep, bg_tok], dim=1)
-        img_xy = torch.cat([full_xy[keep_idx], torch.full((1, 2), float("nan"), device=x_t.device)], dim=0)
-
-        tok = torch.cat(parts + [img_toks], 1)
-        nan = torch.full((S, 2), float("nan"), device=x_t.device)
-        cos, sin = rope_tables(torch.cat([nan, img_xy]), cfg.head_dim, cfg.rope_theta)
-        keymask = torch.cat(masks + [torch.ones(B, img_toks.shape[1], dtype=torch.bool, device=x_t.device)], 1)[:, None, None, :]
+        nan_s = torch.full((S, 2), float("nan"), device=x_t.device)
         mod = self.core_ada(F.silu(c)).view(B, 6, cfg.dc)
-        for blk in self.core:
-            tok = blk(tok, mod, lambda attn, h: attn(h, cos, sin, keymask))
 
-        out_img = tok[:, S:]
-        hc_out = hc_full.clone()
-        hc_out[:, keep_idx] = out_img[:, : len(keep_idx)]
-        hc_out[:, drop_idx] = out_img[:, -1:].expand(-1, len(drop_idx), -1)
+        n_layers = len(self.core)
+        ls = max(0, min(n_layers, int(layer_start)))
+        le = max(ls, min(n_layers, int(layer_end)))
 
-        u1 = self.up1(self.skip1(torch.cat([split(self.split1(hc_out), self.n1), h1], -1)), c)
+        # Pre-sparse dense core layers [0 .. ls)
+        prefix_toks = torch.cat(parts, 1)
+        hc_cur = hc_full + self.modality[2]
+        if ls > 0:
+            tok_dense = torch.cat([prefix_toks, hc_cur], 1)
+            cos_d, sin_d = rope_tables(torch.cat([nan_s, full_xy]), cfg.head_dim, cfg.rope_theta)
+            km_d = torch.cat(masks + [torch.ones(B, self.nc ** 2, dtype=torch.bool, device=x_t.device)], 1)[:, None, None, :]
+            for blk in self.core[:ls]:
+                tok_dense = blk(tok_dense, mod, lambda attn, h: attn(h, cos_d, sin_d, km_d))
+            prefix_toks = tok_dense[:, :S]
+            hc_cur = tok_dense[:, S:]
+
+        # Sparse pooled core layers [ls .. le)
+        if le > ls:
+            hc_keep = hc_cur[:, keep_idx]
+            bg_tok = hc_cur[:, drop_idx].mean(dim=1, keepdim=True)
+            img_toks = torch.cat([hc_keep, bg_tok], dim=1)
+            img_xy = torch.cat([full_xy[keep_idx], torch.full((1, 2), float("nan"), device=x_t.device)], dim=0)
+            tok_sp = torch.cat([prefix_toks, img_toks], 1)
+            cos_s, sin_s = rope_tables(torch.cat([nan_s, img_xy]), cfg.head_dim, cfg.rope_theta)
+            km_s = torch.cat(masks + [torch.ones(B, img_toks.shape[1], dtype=torch.bool, device=x_t.device)], 1)[:, None, None, :]
+            for blk in self.core[ls:le]:
+                tok_sp = blk(tok_sp, mod, lambda attn, h: attn(h, cos_s, sin_s, km_s))
+            prefix_toks = tok_sp[:, :S]
+            out_img = tok_sp[:, S:]
+            hc_out = hc_cur.clone()
+            hc_out[:, keep_idx] = out_img[:, : len(keep_idx)]
+            hc_out[:, drop_idx] = out_img[:, -1:].expand(-1, len(drop_idx), -1)
+            hc_cur = hc_out
+
+        # Post-sparse dense core layers [le .. n_layers)
+        if le < n_layers:
+            tok_dense = torch.cat([prefix_toks, hc_cur], 1)
+            cos_d, sin_d = rope_tables(torch.cat([nan_s, full_xy]), cfg.head_dim, cfg.rope_theta)
+            km_d = torch.cat(masks + [torch.ones(B, self.nc ** 2, dtype=torch.bool, device=x_t.device)], 1)[:, None, None, :]
+            for blk in self.core[le:]:
+                tok_dense = blk(tok_dense, mod, lambda attn, h: attn(h, cos_d, sin_d, km_d))
+            hc_cur = tok_dense[:, S:]
+
+        u1 = self.up1(self.skip1(torch.cat([split(self.split1(hc_cur), self.n1), h1], -1)), c)
         u0 = self.out_norm(self.up0(self.skip0(torch.cat([split(self.split0(u1), self.n0), h0], -1)), c))
         return self.x_head(u0).view(B, self.n0, self.n0, CHANNELS), u0
 
@@ -124,6 +165,8 @@ def main():
     ap.add_argument("--steps", type=int, default=16)
     ap.add_argument("--warmup", type=int, default=4)
     ap.add_argument("--tail", type=int, default=2)
+    ap.add_argument("--layer-start", type=int, default=0, help="First core layer to mask (0..15)")
+    ap.add_argument("--layer-end", type=int, default=16, help="End core layer to mask (exclusive, 1..16)")
     ap.add_argument("--out", default="out/compare.png")
     args = ap.parse_args()
 
@@ -140,7 +183,13 @@ def main():
     t_dense = time.perf_counter() - t0
 
     sparse_fn, state = make_auto_sparse_forward(
-        pipe.model, orig_forward, steps=args.steps, warmup_steps=args.warmup, tail_steps=args.tail
+        pipe.model,
+        orig_forward,
+        steps=args.steps,
+        warmup_steps=args.warmup,
+        tail_steps=args.tail,
+        layer_start=args.layer_start,
+        layer_end=args.layer_end,
     )
     pipe.model.forward = sparse_fn
     t0 = time.perf_counter()
