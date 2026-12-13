@@ -100,6 +100,19 @@ RD_FLOW_MASKPOOL=1 rd-flow-64 --prompt "..." --seed 42 -o out.png
 
 ![Dense vs MaskPool-Diff Vulkan C++ Comparison](results/vulkan_compare.png)
 
+#### 12-Character Silhouette Sweep (`rd-flow-64` Vulkan, `dil=1` vs `dil=0`)
+Testing 12 diverse character archetypes (compact → wide/winged) shows how active `4×4` core chunks scale with silhouette area and reveals the exact **speed vs. safety tradeoff** between `dil=1` (8-neighbor border ring) and `dil=0` (tight silhouette, relying on the 2 dense tail steps) (raw metrics: [results/char_bench_12_dil0_vulkan.json](results/char_bench_12_dil0_vulkan.json)):
+
+| Character Archetype | FG Pixels | `dil=1` Chunks → Speedup | `dil=0` Chunks → Speedup | Visual Check (`dil=0`) |
+|---|---:|---:|---:|---|
+| **Crimson Knight / Alchemist** (compact) | 30.9–32.8% | 59–67% → **1.18×** | 42–47% → **1.22–1.26×** | Clean |
+| **Tiny Fairy** (translucent wings) | 22.9% | 59% → **1.19×** | 36% → **1.40×** | Background foliage specks (use `dil=1`) |
+| **Goblin / Rogue / Skeleton / Mage / Samurai** | 28.7–43.1% | 70–82% → **1.08–1.11×** | 46–63% → **1.20–1.25×** | Clean |
+| **Orc / Paladin / Shadow Demon** (bulky/winged) | 57.2–64.9% | 93–98% → **0.99–1.03×** | 75–84% → **1.06–1.12×** | Clean (even floating fireballs) |
+| **Winged Angel** (faint detached halo) | 46.5% | 93% → **1.00×** | 70% → **1.08×** | Faint halo dropped (use `dil=1`) |
+
+![12-Character Dense vs dil=1 vs dil=0 Vulkan Sweep](results/char_bench_12_dil0_vulkan.png)
+
 ### 6. Native `ggml-vulkan` C++ Port on `Qwen-Image-Edit 2511` (60-Layer MMDiT, AMD BC-250)
 On a pure 60-layer MMDiT (`512×640`, 4-step Lightning, `Q4_0`), MaskPool-Diff detects uniform background patches directly on `ref_latents[0]` at Step 0, pools dropped target and reference background tokens into **1 summary token each**, and applies exact analytic flow velocity `v_bg = (x_t - ref) / sigma` to dropped background patches (patch: [patches/sd-cpp-qwen-image-maskpool.patch](patches/sd-cpp-qwen-image-maskpool.patch)):
 
