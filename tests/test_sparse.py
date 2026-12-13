@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from experiments.rdflow_sparse_bench import make_auto_sparse_forward
+from experiments.rdflow_sparse_bench import _sparse_window_level, make_auto_sparse_forward
 
 
 @pytest.fixture
@@ -95,3 +95,90 @@ def test_sandwich_pool_scatter_and_cached_mask(inputs):
     assert torch.equal(state["keep_idx"], keep)
     assert forward(**inputs) is dense.return_value
     assert dense.call_count == 2
+
+
+def test_sparse_window_level_skips_empty_windows_and_pools_bg():
+    torch.manual_seed(0)
+    n, w, D = 16, 8, 4  # 2x2 = 4 windows of 8x8
+    nw = (n // w) ** 2
+    attn_batches = []
+    mlp_w1_tokens = []
+
+    class DummyMLP:
+        def __init__(self):
+            self.w1_lin = torch.nn.Linear(D, 2 * D, bias=False)
+            self.w2_lin = torch.nn.Linear(D, D, bias=False)
+            self.conv = torch.nn.Conv2d(D, D, 3, padding=1, groups=D)
+
+        def w1(self, x):
+            mlp_w1_tokens.append(x.shape[1])
+            return self.w1_lin(x)
+
+        def w2(self, x):
+            return self.w2_lin(x)
+
+        def __call__(self, x, hw):
+            a, g = self.w1(x).chunk(2, -1)
+            B, N, C = a.shape
+            a = self.conv(a.transpose(1, 2).reshape(B, C, hw[0], hw[1])).reshape(B, C, N).transpose(1, 2)
+            return self.w2(torch.nn.functional.silu(g) * a)
+
+    def make_block():
+        def attn(hw_, cos, sin):
+            attn_batches.append(hw_.shape[0])
+            assert cos.shape[0] == hw_.shape[0]
+            assert sin.shape[0] == hw_.shape[0]
+            return hw_ * 0.5
+
+        return SimpleNamespace(
+            n1=lambda x: x,
+            n2=lambda x: x,
+            attn=attn,
+            mlp=DummyMLP(),
+            table=torch.ones(6, D),
+        )
+
+    def _windows(x, shift):
+        B, _, C = x.shape
+        g = x.view(B, n, n, C)
+        if shift:
+            g = torch.roll(g, (-shift, -shift), (1, 2))
+        return g.view(B, n // w, w, n // w, w, C).permute(0, 1, 3, 2, 4, 5).reshape(B * nw, w * w, C)
+
+    def _unwindows(x, shift, B):
+        C = x.shape[-1]
+        g = x.view(B, n // w, n // w, w, w, C).permute(0, 1, 3, 2, 4, 5).reshape(B, n, n, C)
+        if shift:
+            g = torch.roll(g, (shift, shift), (1, 2))
+        return g.reshape(B, n * n, C)
+
+    level = SimpleNamespace(
+        n=n, w=w, head_dim=4, theta=100.0,
+        ada=lambda c: torch.zeros(c.shape[0], 6 * D),
+        blocks=[make_block(), make_block()],
+        _windows=_windows,
+        _unwindows=_unwindows,
+    )
+    grid_xy = lambda sz, dev: torch.cartesian_prod(torch.arange(sz), torch.arange(sz)).float()
+    rope_tables = lambda xy, dim, theta: (torch.ones(xy.shape[0], dim // 2), torch.zeros(xy.shape[0], dim // 2))
+
+    # Only top-left 4x4 pixels active -> 1 active window out of 4 at shift=0, 1 active at shift=4.
+    mask = torch.zeros((n, n), dtype=torch.bool)
+    mask[0:4, 0:4] = True
+    x = torch.randn(1, n * n, D)
+    c = torch.zeros(1, D)
+    out = _sparse_window_level(level, x, c, mask, rope_tables, grid_xy)
+    assert out.shape == x.shape
+    assert not out.isnan().any()
+    # Each block should run 1 active window + 1 pooled BG window = 2 windows (instead of 4)
+    assert attn_batches == [2, 2]
+    # Each block's MLP w1 should see 16 active tokens + 1 pooled BG token = 17 (instead of 256)
+    assert mlp_w1_tokens == [17, 17]
+
+    # Full mask -> runs all 4 windows and all 256 tokens densely
+    attn_batches.clear()
+    mlp_w1_tokens.clear()
+    out_full = _sparse_window_level(level, x, c, torch.ones((n, n), dtype=torch.bool), rope_tables, grid_xy)
+    assert out_full.shape == x.shape
+    assert attn_batches == [4, 4]
+    assert mlp_w1_tokens == [256, 256]

@@ -84,6 +84,10 @@ HTML = r"""<!DOCTYPE html>
       <input id="alphaThresh" type="range" min="-0.95" max="0.2" step="0.05" value="-0.6" />
       <div class="row"><span>Mask Border Dilation</span><span id="dilVal" class="badge">1 patch</span></div>
       <input id="dilation" type="range" min="0" max="3" step="1" value="1" />
+      <label class="row" style="margin-top:4px; cursor:pointer; color:var(--text);">
+        <span>Skip Empty 8×8 Windows (down/up)</span>
+        <input id="sparseWindows" type="checkbox" checked />
+      </label>
     </div>
 
     <button id="btnRun" class="btn">Run Dense vs. MaskPool</button>
@@ -148,6 +152,7 @@ document.getElementById("btnRun").addEventListener("click", async () => {
         tail: parseInt(document.getElementById("tail").value, 10),
         alphaThresh: parseFloat(document.getElementById("alphaThresh").value),
         dilation: parseInt(document.getElementById("dilation").value, 10),
+        sparseWindows: document.getElementById("sparseWindows").checked,
       }),
     });
     const d = await r.json();
@@ -157,7 +162,7 @@ document.getElementById("btnRun").addEventListener("click", async () => {
     document.getElementById("tDense").textContent = d.tDense + "s";
     document.getElementById("tSparse").textContent = d.tSparse + "s";
     document.getElementById("stats").textContent =
-      `Speedup: ${d.speedup}x · Active Core Tokens: ${d.activeTokens}/256 · Masked Layers: [${d.layerStart}..${d.layerEnd})`;
+      `Speedup: ${d.speedup}x · Active Core Tokens: ${d.activeTokens}/256 · Masked Layers: [${d.layerStart}..${d.layerEnd}) · Windows: ${d.sparseWindows ? "Sparse" : "Dense"}`;
   } catch (e) {
     document.getElementById("stats").textContent = "Error: " + e.message;
   } finally {
@@ -207,6 +212,7 @@ class Handler(BaseHTTPRequestHandler):
             tl = int(req.get("tail", 2))
             at = float(req.get("alphaThresh", -0.6))
             dil = int(req.get("dilation", 1))
+            sw = bool(req.get("sparseWindows", True))
 
             PIPE.read(prompt)
             PIPE.model.forward = ORIG_FORWARD
@@ -218,6 +224,7 @@ class Handler(BaseHTTPRequestHandler):
                 PIPE.model, ORIG_FORWARD,
                 steps=16, warmup_steps=wu, tail_steps=tl,
                 layer_start=ls, layer_end=le, alpha_thresh=at, dilation=dil,
+                sparse_windows=sw,
             )
             PIPE.model.forward = fn
             t0 = time.perf_counter()
@@ -234,6 +241,7 @@ class Handler(BaseHTTPRequestHandler):
                 "activeTokens": k,
                 "layerStart": ls,
                 "layerEnd": le,
+                "sparseWindows": sw,
             })
         except Exception as e:
             return self._send_json(500, {"error": str(e)})

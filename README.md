@@ -75,6 +75,16 @@ Adding 2 dense tail steps sharpens 1px outlines on thin geometry (e.g., sword bl
 
 ![Dense vs Sandwich 4-10-2 Comparison](results/sandwich_compare.png)
 
+### 4. Core + Pooled Sparse `8×8` Windows (`down0`/`down1`/`up1`/`up0`, Sandwich 4-10-2)
+Skipping empty `8×8` windows (with 1 pooled background window in attention + 1 pooled background token in Conv-SwiGLU) further cuts denoising time and suppresses stray background specks:
+
+| Prompt | Dense (16/16) | Core-Only (4-10-2) | Core + Sparse Windows (4-10-2) | Active Core Tokens | Speedup |
+|---|---:|---:|---:|---:|---:|
+| **Knight** | 22.54 s | 18.36 s (1.23×) | **18.00 s** | 145 / 256 (57%) | **1.25×** |
+| **Golden Sword** | 23.09 s | 16.88 s (1.37×) | **16.00 s** | 85 / 256 (33%) | **1.44×** |
+
+![Dense vs Core-Only vs Core+Sparse Windows](results/window_sparse_compare.png)
+
 ---
 
 ## Setup and tests
@@ -124,6 +134,7 @@ Open `http://<host>:8199/` in your browser.
 | `--tail` | `2` | Final dense denoising steps for crisp 1px outline sharpening |
 | `--layer-start` | `0` | First `16×16` core Transformer block (`0..15`) to run in Pooled Sparse mode |
 | `--layer-end` | `16` | End `16×16` core Transformer block (`1..16`, exclusive) |
+| `--no-sparse-windows` | `False` | Disable pooled empty `8×8` window skipping in `down0`/`down1`/`up1`/`up0` |
 
 ---
 
@@ -151,7 +162,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for C++ / `ggml-vulkan` (`stabl
 - [x] Zero-training Auto-Silhouette Early-Exit (`alpha` → Pooled Sparse Core)
 - [x] Dense → Sparse → Dense (`4-10-2`) sandwich for razor-sharp 1px outlines
 - [x] Per-layer core masking sliders (`--layer-start` / `--layer-end`) & interactive web UI (`ui.py`)
-- [ ] Skip empty `8×8` windows in `down0`/`down1`/`up1`/`up0` for additional speedup
+- [x] Skip empty `8×8` windows in `down0`/`down1`/`up1`/`up0` for additional speedup
 - [ ] Port Pooled Sparse Core to `sd-cpp-rdflow` (`ggml-vulkan` C++)
 - [ ] Port Known-Background Token Pooling to `Qwen-Image-Edit` 60-layer MMDiT in `stable-diffusion.cpp`
 - [ ] Optional Stage-1 micro B/W silhouette predictor (`16×16` binary mask in `<5 ms`)

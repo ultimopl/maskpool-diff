@@ -15,6 +15,76 @@ import torch
 import torch.nn.functional as F
 
 
+def _sparse_window_level(level, x, c, mask_2d, rope_tables, grid_xy):
+    """Run a WindowLevel skipping empty 8x8 windows (+1 pooled BG window) and blank MLP tokens."""
+    B, _, D = x.shape
+    n, w = level.n, level.w
+    nw = (n // w) ** 2
+    mod = level.ada(F.silu(c)).view(B, 6, D)
+    xy = grid_xy(n, x.device)
+
+    flat_mask = mask_2d.reshape(-1)
+    keep_tok = torch.where(flat_mask)[0]
+    drop_tok = torch.where(~flat_mask)[0]
+    has_drop_tok = len(drop_tok) > 0
+
+    for i, blk in enumerate(level.blocks):
+        shift = (w // 2) if i % 2 else 0
+        m_shift = torch.roll(mask_2d, (-shift, -shift), (0, 1)) if shift else mask_2d
+        win_active = m_shift.view(n // w, w, n // w, w).permute(0, 2, 1, 3).reshape(nw, w * w).any(dim=1)
+        keep_w = torch.where(win_active)[0]
+        drop_w = torch.where(~win_active)[0]
+
+        cos, sin = rope_tables(level._windows(xy[None], shift).reshape(-1, 2), level.head_dim, level.theta)
+        cos = cos.view(nw, w * w, -1)[:, None]
+        sin = sin.view(nw, w * w, -1)[:, None]
+
+        sh1, sc1, g1, sh2, sc2, g2 = (mod + blk.table[None]).unbind(1)
+        h_attn = blk.n1(x) * (1 + sc1[:, None]) + sh1[:, None]
+        hw_ = level._windows(h_attn, shift)
+        if len(drop_w) == 0:
+            o = blk.attn(hw_, cos.repeat(B, 1, 1, 1), sin.repeat(B, 1, 1, 1))
+            attn_out = level._unwindows(o, shift, B)
+        else:
+            Kw, Dw = len(keep_w), len(drop_w)
+            hw_v = hw_.view(B, nw, w * w, D)
+            hw_bg = hw_v[:, drop_w].mean(dim=1, keepdim=True)
+            hw_sp = torch.cat([hw_v[:, keep_w], hw_bg], dim=1).reshape(B * (Kw + 1), w * w, D)
+            cos_bg = torch.ones((1, 1, w * w, cos.shape[-1]), device=cos.device, dtype=cos.dtype)
+            sin_bg = torch.zeros_like(cos_bg)
+            cos_sp = torch.cat([cos[keep_w], cos_bg], dim=0).repeat(B, 1, 1, 1)
+            sin_sp = torch.cat([sin[keep_w], sin_bg], dim=0).repeat(B, 1, 1, 1)
+            o_sp = blk.attn(hw_sp, cos_sp, sin_sp).view(B, Kw + 1, w * w, D)
+            o_full = torch.empty((B, nw, w * w, D), device=x.device, dtype=o_sp.dtype)
+            o_full[:, keep_w] = o_sp[:, :Kw]
+            o_full[:, drop_w] = o_sp[:, -1:].expand(-1, Dw, -1, -1)
+            attn_out = level._unwindows(o_full.reshape(B * nw, w * w, D), shift, B)
+        x = x + g1[:, None] * attn_out
+
+        h_mlp = blk.n2(x) * (1 + sc2[:, None]) + sh2[:, None]
+        if not has_drop_tok:
+            mlp_out = blk.mlp(h_mlp, (n, n))
+        else:
+            Kt, Dt = len(keep_tok), len(drop_tok)
+            h_bg = h_mlp[:, drop_tok].mean(dim=1, keepdim=True)
+            h_sp = torch.cat([h_mlp[:, keep_tok], h_bg], dim=1)
+            a_sp, g_sp = blk.mlp.w1(h_sp).chunk(2, -1)
+            if blk.mlp.conv is not None:
+                H = a_sp.shape[-1]
+                a_grid = torch.empty((B, n * n, H), device=x.device, dtype=a_sp.dtype)
+                a_grid[:, keep_tok] = a_sp[:, :Kt]
+                a_grid[:, drop_tok] = a_sp[:, -1:].expand(-1, Dt, -1)
+                a_grid = blk.mlp.conv(a_grid.transpose(1, 2).reshape(B, H, n, n)).reshape(B, H, n * n).transpose(1, 2)
+                a_sp = torch.cat([a_grid[:, keep_tok], a_grid[:, drop_tok].mean(dim=1, keepdim=True)], dim=1)
+            out_sp = blk.mlp.w2(F.silu(g_sp) * a_sp)
+            mlp_out = torch.empty((B, n * n, D), device=x.device, dtype=out_sp.dtype)
+            mlp_out[:, keep_tok] = out_sp[:, :Kt]
+            mlp_out[:, drop_tok] = out_sp[:, -1:].expand(-1, Dt, -1)
+        x = x + g2[:, None] * mlp_out
+
+    return x
+
+
 def make_auto_sparse_forward(
     model,
     orig_forward,
@@ -25,13 +95,14 @@ def make_auto_sparse_forward(
     layer_end=16,
     alpha_thresh=-0.6,
     dilation=1,
+    sparse_windows=True,
     state=None,
 ):
     from rdflow.layers import grid_xy, merge, split, rope_tables, timestep_embed
     from rdflow.model import CHANNELS
 
     if state is None:
-        state = {"step": 0, "keep_idx": None, "drop_idx": None}
+        state = {"step": 0, "keep_idx": None, "drop_idx": None, "mask16": None, "mask32": None, "mask64": None}
 
     def auto_sparse_forward(self, x_t, t, style, source, text, text_mask, pal=None, attrs=None, sc=None, bg=None):
         state["step"] += 1
@@ -48,6 +119,9 @@ def make_auto_sparse_forward(
             mask16_dil = mask16[0, 0] > 0
             if mask16_dil.sum() < 16:
                 mask16_dil[:] = True
+            state["mask16"] = mask16_dil
+            state["mask32"] = F.interpolate(mask16_dil[None, None].float(), scale_factor=2, mode="nearest")[0, 0] > 0
+            state["mask64"] = F.interpolate(mask16_dil[None, None].float(), scale_factor=4, mode="nearest")[0, 0] > 0
             state["keep_idx"] = torch.where(mask16_dil.reshape(-1))[0]
             state["drop_idx"] = torch.where(~mask16_dil.reshape(-1))[0]
 
@@ -80,8 +154,13 @@ def make_auto_sparse_forward(
             prev = sc if sc is not None else torch.zeros_like(x_t)
             xin = torch.cat([xin, prev.reshape(B, -1, CHANNELS).to(xin.dtype)], -1)
 
-        h0 = self.down0(self.inp(xin), c)
-        h1 = self.down1(self.merge0(merge(h0, self.n0)), c)
+        def run_window(level, h, mask_2d):
+            if sparse_windows and hasattr(level, "blocks"):
+                return _sparse_window_level(level, h, c, mask_2d, rope_tables, grid_xy)
+            return level(h, c)
+
+        h0 = run_window(self.down0, self.inp(xin), state["mask64"])
+        h1 = run_window(self.down1, self.merge0(merge(h0, self.n0)), state["mask32"])
         ctx = self.text_proj(text.to(self.text_proj.weight.dtype))
         if cfg.text_adapter:
             L0 = ctx.shape[1]
@@ -150,8 +229,8 @@ def make_auto_sparse_forward(
                 tok_dense = blk(tok_dense, mod, lambda attn, h: attn(h, cos_d, sin_d, km_d))
             hc_cur = tok_dense[:, S:]
 
-        u1 = self.up1(self.skip1(torch.cat([split(self.split1(hc_cur), self.n1), h1], -1)), c)
-        u0 = self.out_norm(self.up0(self.skip0(torch.cat([split(self.split0(u1), self.n0), h0], -1)), c))
+        u1 = run_window(self.up1, self.skip1(torch.cat([split(self.split1(hc_cur), self.n1), h1], -1)), state["mask32"])
+        u0 = self.out_norm(run_window(self.up0, self.skip0(torch.cat([split(self.split0(u1), self.n0), h0], -1)), state["mask64"]))
         return self.x_head(u0).view(B, self.n0, self.n0, CHANNELS), u0
 
     return types.MethodType(auto_sparse_forward, model), state
@@ -167,6 +246,7 @@ def main():
     ap.add_argument("--tail", type=int, default=2)
     ap.add_argument("--layer-start", type=int, default=0, help="First core layer to mask (0..15)")
     ap.add_argument("--layer-end", type=int, default=16, help="End core layer to mask (exclusive, 1..16)")
+    ap.add_argument("--no-sparse-windows", action="store_true", help="Disable empty 8x8 window skipping in down0/down1/up1/up0")
     ap.add_argument("--out", default="out/compare.png")
     args = ap.parse_args()
 
@@ -190,6 +270,7 @@ def main():
         tail_steps=args.tail,
         layer_start=args.layer_start,
         layer_end=args.layer_end,
+        sparse_windows=not args.no_sparse_windows,
     )
     pipe.model.forward = sparse_fn
     t0 = time.perf_counter()
