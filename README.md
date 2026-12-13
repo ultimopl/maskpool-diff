@@ -36,6 +36,16 @@ It supports two modes:
 
 ![Dense vs Auto-Sparse Comparison](results/auto_sparse_compare.png)
 
+### 3. Dense → Sparse → Dense Sandwich (4 Dense → 10 Pooled Sparse → 2 Dense)
+Running the final 2 steps dense restores razor-sharp 1px outlines on thin geometry (like sword blades):
+
+| Prompt | Dense (16/16) | Sandwich (4-10-2) | Active Core Tokens | Speedup |
+|---|---:|---:|---:|---:|
+| **Knight** | 23.45 s | **19.08 s** | 150 / 256 (59%) | **1.23×** |
+| **Golden Sword** | 23.21 s | **16.82 s** | 85 / 256 (33%) | **1.38×** |
+
+![Dense vs Sandwich 4-10-2 Comparison](results/sandwich_compare.png)
+
 ---
 
 ## Running the Benchmark

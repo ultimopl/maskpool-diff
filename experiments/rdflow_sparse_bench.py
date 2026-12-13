@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 
 
-def make_auto_sparse_forward(model, orig_forward, warmup_steps=3, alpha_thresh=-0.6, state=None):
+def make_auto_sparse_forward(model, orig_forward, steps=16, warmup_steps=4, tail_steps=2, alpha_thresh=-0.6, state=None):
     from rdflow.layers import grid_xy, merge, split, rope_tables, timestep_embed
     from rdflow.model import CHANNELS
 
@@ -24,7 +24,8 @@ def make_auto_sparse_forward(model, orig_forward, warmup_steps=3, alpha_thresh=-
 
     def auto_sparse_forward(self, x_t, t, style, source, text, text_mask, pal=None, attrs=None, sc=None, bg=None):
         state["step"] += 1
-        if state["step"] <= warmup_steps or sc is None:
+        s = state["step"]
+        if s <= warmup_steps or s > (steps - tail_steps) or sc is None:
             return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
 
         if state["keep_idx"] is None:
@@ -121,7 +122,8 @@ def main():
     ap.add_argument("--prompt", default="pixel art game asset, ornate golden fantasy longsword with glowing blue gem, vertical, dark crisp outlines, transparent background")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--steps", type=int, default=16)
-    ap.add_argument("--warmup", type=int, default=3)
+    ap.add_argument("--warmup", type=int, default=4)
+    ap.add_argument("--tail", type=int, default=2)
     ap.add_argument("--out", default="out/compare.png")
     args = ap.parse_args()
 
@@ -137,7 +139,9 @@ def main():
     img_dense = pipe(args.prompt, n=1, seed=args.seed, transparent=True, steps=args.steps)[0]
     t_dense = time.perf_counter() - t0
 
-    sparse_fn, state = make_auto_sparse_forward(pipe.model, orig_forward, warmup_steps=args.warmup)
+    sparse_fn, state = make_auto_sparse_forward(
+        pipe.model, orig_forward, steps=args.steps, warmup_steps=args.warmup, tail_steps=args.tail
+    )
     pipe.model.forward = sparse_fn
     t0 = time.perf_counter()
     img_sparse = pipe(args.prompt, n=1, seed=args.seed, transparent=True, steps=args.steps)[0]
