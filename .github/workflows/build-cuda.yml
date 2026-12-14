@@ -1,0 +1,82 @@
+name: Build CUDA Binaries (sd-cli & sd-server)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to attach the CUDA archive to"
+        required: true
+        default: "v0.1.0"
+      cuda_archs:
+        description: "CMake CUDA architectures (semicolon-separated)"
+        required: true
+        default: "75;80;86;89;90"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x64-cuda:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout maskpool-diff
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install CUDA 12.6 minimal build toolchain + Ninja
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            cuda-minimal-build-12-6 \
+            libcublas-dev-12-6 \
+            ninja-build \
+            cmake
+          echo "/usr/local/cuda-12.6/bin" >> "$GITHUB_PATH"
+          echo "CUDAToolkit_ROOT=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
+
+      - name: Clone stable-diffusion.cpp and apply MaskPool-Diff patches
+        run: |
+          git clone --branch rd-flow-64 https://github.com/jahu00/stable-diffusion.cpp.git sd-cpp
+          cd sd-cpp
+          git checkout 7e14e72
+          git submodule update --init --recursive
+          git apply -p0 "$GITHUB_WORKSPACE/patches/sd-cpp-rdflow-maskpool.patch"
+          git apply -p0 "$GITHUB_WORKSPACE/patches/sd-cpp-qwen-image-maskpool.patch"
+
+      - name: Configure and build sd-cli & sd-server (CUDA)
+        run: |
+          nvcc --version
+          cd sd-cpp
+          cmake -B build -G Ninja \
+            -DSD_CUDA=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_archs }}"
+          cmake --build build --target sd-cli sd-server -j "$(nproc)"
+          ls -lh build/bin/sd-cli build/bin/sd-server
+          ldd build/bin/sd-cli
+
+      - name: Package CUDA archive and checksum
+        run: |
+          mkdir -p dist
+          tar -C sd-cpp/build/bin -czf dist/maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz sd-cli sd-server
+          cd dist
+          sha256sum maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz > SHA256SUMS-cuda.txt
+          ls -lh maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz
+          cat SHA256SUMS-cuda.txt
+
+      - name: Upload CUDA archive to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" \
+            dist/maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz \
+            dist/SHA256SUMS-cuda.txt \
+            --clobber
