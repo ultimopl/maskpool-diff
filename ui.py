@@ -16,7 +16,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from experiments.rdflow_sparse_bench import active_token_count, make_auto_sparse_forward
+from maskpool_diff import MaskPool, MaskPoolConfig
 
 PIPE = None
 ORIG_FORWARD = None
@@ -272,6 +272,7 @@ class Handler(BaseHTTPRequestHandler):
             at = float(req.get("alphaThresh", -0.6))
             dil = int(req.get("dilation", 1))
             sw = bool(req.get("sparseWindows", True))
+            min_savings = float(req.get("minSavings", 0.0))
             mode = req.get("maskMode", "auto")
             init_mask = None
             pred = None
@@ -284,6 +285,24 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send_json(400, {"error": "No Stage-1 predictor loaded (start ui.py with --silhouette-ckpt <path.pt>)"})
                 pred = PREDICTOR
 
+            try:
+                cfg = MaskPoolConfig(
+                    mode=mode,
+                    steps=16,
+                    warmup_steps=wu,
+                    tail_steps=tl,
+                    layer_start=ls,
+                    layer_end=le,
+                    alpha_thresh=at,
+                    dilation=dil,
+                    sparse_windows=sw,
+                    min_savings=min_savings,
+                    init_mask=init_mask,
+                    silhouette_predictor=pred,
+                )
+            except ValueError as e:
+                return self._send_json(400, {"error": str(e)})
+
             with INFER_LOCK:
                 try:
                     PIPE.read(prompt)
@@ -292,32 +311,27 @@ class Handler(BaseHTTPRequestHandler):
                     img_d = PIPE(prompt, n=1, seed=seed, transparent=True, steps=16)[0]
                     td = time.perf_counter() - t0
 
-                    fn, st = make_auto_sparse_forward(
-                        PIPE.model, ORIG_FORWARD,
-                        steps=16, warmup_steps=wu, tail_steps=tl,
-                        layer_start=ls, layer_end=le, alpha_thresh=at, dilation=dil,
-                        sparse_windows=sw, init_mask=init_mask, silhouette_predictor=pred,
-                    )
-                    PIPE.model.forward = fn
-                    t0 = time.perf_counter()
-                    img_s = PIPE(prompt, n=1, seed=seed, transparent=True, steps=16)[0]
-                    ts = time.perf_counter() - t0
+                    with MaskPool(PIPE.model, cfg) as pool:
+                        img_s = PIPE(prompt, n=1, seed=seed, transparent=True, steps=16)[0]
+                    stats = pool.stats
+                    ts = stats.elapsed_s
                 finally:
                     PIPE.model.forward = ORIG_FORWARD
 
-            k = active_token_count(st)
             return self._send_json(200, {
                 "densePng": img_to_b64(img_d),
                 "sparsePng": img_to_b64(img_s),
                 "tDense": round(td, 2),
                 "tSparse": round(ts, 2),
                 "speedup": round(td / max(ts, 0.01), 2),
-                "activeTokens": k,
-                "firstSparseStep": st.get("first_sparse_step"),
+                "activeTokens": stats.active_tokens,
+                "firstSparseStep": stats.first_sparse_step,
+                "fallbackReason": stats.fallback_reason,
+                "tokenSavings": stats.token_savings,
                 "layerStart": ls,
                 "layerEnd": le,
                 "sparseWindows": sw,
-                "maskSource": st.get("mask_source", mode),
+                "maskSource": stats.mask_source,
             })
         except Exception as e:
             return self._send_json(500, {"error": str(e)})

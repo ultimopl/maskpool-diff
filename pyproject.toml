@@ -1,8 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "maskpool-diff"
 version = "0.1.0"
+description = "Zero-training background token pooling for Diffusion Transformers"
+readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = ["torch>=2.5", "pillow>=10", "numpy>=1.26"]
+
+[tool.setuptools]
+packages = ["maskpool_diff", "experiments"]
+py-modules = ["silhouette_net"]
 
 [dependency-groups]
 dev = ["pytest>=8"]

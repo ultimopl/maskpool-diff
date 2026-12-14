@@ -104,6 +104,7 @@ def make_auto_sparse_forward(
     init_mask=None,
     silhouette_predictor=None,
     predictor_thresh=0.5,
+    min_savings=0.0,
     state=None,
 ):
     from rdflow.layers import grid_xy, merge, split, rope_tables, timestep_embed
@@ -118,6 +119,8 @@ def make_auto_sparse_forward(
     if state is None:
         state = {
             "step": 0,
+            "sparse_steps": 0,
+            "total_tokens": 256,
             "keep_idx": None,
             "drop_idx": None,
             "mask16": None,
@@ -125,13 +128,20 @@ def make_auto_sparse_forward(
             "mask64": None,
             "mask_source": "auto",
             "first_sparse_step": None,
+            "fallback_reason": None,
         }
     else:
+        state.setdefault("sparse_steps", 0)
+        state.setdefault("total_tokens", 256)
         state.setdefault("first_sparse_step", None)
+        state.setdefault("fallback_reason", None)
 
     def _set_mask16(mask16_dil, source_name):
         if mask16_dil.sum() < 16:
             mask16_dil = torch.ones_like(mask16_dil, dtype=torch.bool)
+            if state["first_sparse_step"] is None:
+                state["fallback_reason"] = "tiny_foreground"
+        state["total_tokens"] = int(mask16_dil.numel())
         state["mask16"] = mask16_dil
         state["mask32"] = F.interpolate(mask16_dil[None, None].float(), scale_factor=2, mode="nearest")[0, 0] > 0
         state["mask64"] = F.interpolate(mask16_dil[None, None].float(), scale_factor=4, mode="nearest")[0, 0] > 0
@@ -149,9 +159,15 @@ def make_auto_sparse_forward(
         else:
             ls = max(0, int(layer_start))
             le = max(ls, int(layer_end))
-        if s <= eff_warmup or s > (steps - tail_steps) or ls >= le:
+        if ls >= le:
+            if state["first_sparse_step"] is None:
+                state["fallback_reason"] = "disabled_layers"
+            return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
+        if s <= eff_warmup or s > (steps - tail_steps):
             return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
         if not has_step1_mask and sc is None:
+            if state["first_sparse_step"] is None:
+                state["fallback_reason"] = "missing_self_cond"
             return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
 
         if state["keep_idx"] is None:
@@ -179,8 +195,19 @@ def make_auto_sparse_forward(
         keep_idx = state["keep_idx"]
         drop_idx = state["drop_idx"]
         if len(drop_idx) == 0:
+            if state["first_sparse_step"] is None and state["fallback_reason"] is None:
+                state["fallback_reason"] = "full_mask"
             return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
 
+        total_tokens = int(state.get("total_tokens", 256))
+        savings = 1.0 - (len(keep_idx) + 1) / max(total_tokens, 1)
+        if min_savings > 0.0 and savings < min_savings:
+            if state["first_sparse_step"] is None:
+                state["fallback_reason"] = "low_savings"
+            return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
+
+        state["fallback_reason"] = None
+        state["sparse_steps"] += 1
         if state.get("first_sparse_step") is None:
             state["first_sparse_step"] = s
 
@@ -287,20 +314,29 @@ def make_auto_sparse_forward(
 
 
 def active_token_count(state, total_tokens=256):
+    total = int(state.get("total_tokens", total_tokens))
     keep_idx = state.get("keep_idx")
     drop_idx = state.get("drop_idx")
-    if keep_idx is not None and drop_idx is not None and len(drop_idx) > 0:
+    if (
+        state.get("first_sparse_step") is not None
+        and keep_idx is not None
+        and drop_idx is not None
+        and len(drop_idx) > 0
+    ):
         return len(keep_idx) + 1
-    return total_tokens
+    return total
 
 
 def format_bench_summary(state, t_dense, t_sparse, total_tokens=256):
+    total = int(state.get("total_tokens", total_tokens))
     first_step = state.get("first_sparse_step")
-    k = active_token_count(state, total_tokens=total_tokens)
+    k = active_token_count(state, total_tokens=total)
     speedup = t_dense / max(t_sparse, 1e-9)
     if first_step is None:
-        return f"Dense: {t_dense:.2f}s | Auto-Sparse (dense fallback, {k}/{total_tokens} tokens): {t_sparse:.2f}s | Speedup: {speedup:.2f}x"
-    return f"Dense: {t_dense:.2f}s | Auto-Sparse ({k}/{total_tokens} tokens from step {first_step}): {t_sparse:.2f}s | Speedup: {speedup:.2f}x"
+        reason = state.get("fallback_reason")
+        suffix = f", reason={reason}" if reason else ""
+        return f"Dense: {t_dense:.2f}s | Auto-Sparse (dense fallback, {k}/{total} tokens{suffix}): {t_sparse:.2f}s | Speedup: {speedup:.2f}x"
+    return f"Dense: {t_dense:.2f}s | Auto-Sparse ({k}/{total} tokens from step {first_step}): {t_sparse:.2f}s | Speedup: {speedup:.2f}x"
 
 
 def main():
@@ -316,6 +352,7 @@ def main():
     ap.add_argument("--no-sparse-windows", action="store_true", help="Disable empty 8x8 window skipping in down0/down1/up1/up0")
     ap.add_argument("--bw-mask", default="", help="Optional B/W binary mask PNG (white=active, black=BG); skips warmup steps")
     ap.add_argument("--silhouette-ckpt", default="", help="Optional Stage-1 MicroSilhouettePredictor .pt checkpoint; predicts 16x16 B/W mask at Step 1")
+    ap.add_argument("--min-savings", type=float, default=0.0, help="Minimum fraction of spatial tokens saved to enable pooling (e.g. 0.15); falls back to dense below this")
     ap.add_argument("--out", default="out/compare.png")
     args = ap.parse_args()
 
@@ -342,6 +379,7 @@ def main():
         sparse_windows=not args.no_sparse_windows,
         init_mask=args.bw_mask or None,
         silhouette_predictor=args.silhouette_ckpt or None,
+        min_savings=args.min_savings,
     )
     pipe.model.forward = sparse_fn
     t0 = time.perf_counter()
