@@ -1,0 +1,131 @@
+{
+  "timestamp_utc": "2026-12-14T11:37:17.313094+00:00",
+  "git_commit": "unknown",
+  "hostname": "bc250",
+  "os": "Linux 7.3.5-2-cachyos",
+  "python": "3.12.16",
+  "environment": {
+    "backend": "pytorch-rdflow (cpu)",
+    "hardware": "CPU (x86_64)",
+    "torch": "2.15.0+cpu"
+  },
+  "config": {
+    "steps": 16,
+    "warmup": 4,
+    "tail": 2,
+    "layer_start": 0,
+    "layer_end": 16,
+    "dilation": 1,
+    "min_savings": 0.15,
+    "sparse_windows": true
+  },
+  "summary": {
+    "total_cases": 4,
+    "pooled_cases": 2,
+    "fallback_cases": 2,
+    "median_speedup_pooled": 1.361,
+    "median_fg_ssim": 0.908,
+    "mean_fg_rgb_mae": 20.2,
+    "median_alpha_iou": 0.9335,
+    "median_fallback_overhead_pct": -0.55,
+    "fallback_all_exact": true
+  },
+  "records": [
+    {
+      "slug": "golden_sword",
+      "category": "compact_object",
+      "prompt": "pixel art game asset, ornate golden fantasy longsword with glowing blue gem, vertical, dark crisp outlines, transparent background",
+      "seed": 42,
+      "dense_s": 22.318,
+      "pooled_s": 15.054,
+      "speedup": 1.482,
+      "used_pooling": true,
+      "active_tokens": 76,
+      "total_tokens": 256,
+      "token_savings": 0.7031,
+      "first_sparse_step": 5,
+      "fallback_reason": null,
+      "peak_rss_mb": 6842.1,
+      "peak_vram_mb": 0.0,
+      "metrics": {
+        "fg_ssim": 0.9461,
+        "alpha_iou": 0.9023,
+        "fg_rgb_mae": 28.14,
+        "bg_artifact_px": 7,
+        "exact_match": false
+      }
+    },
+    {
+      "slug": "crimson_knight",
+      "category": "character",
+      "prompt": "pixel art game character, female knight in crimson and gold armor, idle pose, dark crisp outlines, transparent background",
+      "seed": 42,
+      "dense_s": 22.055,
+      "pooled_s": 17.801,
+      "speedup": 1.239,
+      "used_pooling": true,
+      "active_tokens": 150,
+      "total_tokens": 256,
+      "token_savings": 0.4141,
+      "first_sparse_step": 5,
+      "fallback_reason": null,
+      "peak_rss_mb": 6858.3,
+      "peak_vram_mb": 0.0,
+      "metrics": {
+        "fg_ssim": 0.8699,
+        "alpha_iou": 0.9647,
+        "fg_rgb_mae": 12.27,
+        "bg_artifact_px": 16,
+        "exact_match": false
+      }
+    },
+    {
+      "slug": "dragon_paladin",
+      "category": "wide_silhouette",
+      "prompt": "pixel art game character, massive dragon paladin with huge spread wings and giant greatsword, dark crisp outlines, transparent background",
+      "seed": 88,
+      "dense_s": 22.218,
+      "pooled_s": 21.945,
+      "speedup": 1.012,
+      "used_pooling": false,
+      "active_tokens": 256,
+      "total_tokens": 256,
+      "token_savings": 0.0,
+      "first_sparse_step": null,
+      "fallback_reason": "low_savings",
+      "peak_rss_mb": 6858.3,
+      "peak_vram_mb": 0.0,
+      "metrics": {
+        "fg_ssim": 1.0,
+        "alpha_iou": 1.0,
+        "fg_rgb_mae": 0.0,
+        "bg_artifact_px": 0,
+        "exact_match": true
+      }
+    },
+    {
+      "slug": "golden_sword_fallback_oor",
+      "category": "deliberate_fallback",
+      "prompt": "pixel art game asset, ornate golden fantasy longsword with glowing blue gem, vertical, dark crisp outlines, transparent background",
+      "seed": 42,
+      "dense_s": 22.577,
+      "pooled_s": 22.607,
+      "speedup": 0.999,
+      "used_pooling": false,
+      "active_tokens": 256,
+      "total_tokens": 256,
+      "token_savings": 0.0,
+      "first_sparse_step": null,
+      "fallback_reason": "disabled_layers",
+      "peak_rss_mb": 6858.3,
+      "peak_vram_mb": 0.0,
+      "metrics": {
+        "fg_ssim": 1.0,
+        "alpha_iou": 1.0,
+        "fg_rgb_mae": 0.0,
+        "bg_artifact_px": 0,
+        "exact_match": true
+      }
+    }
+  ]
+}

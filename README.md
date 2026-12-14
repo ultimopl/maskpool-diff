@@ -168,11 +168,12 @@ Run and benchmark MaskPool-Diff directly on NVIDIA GPUs (**Free T4 16GB**, **L4*
 | [notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb](notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb) | **Qwen-Image-Edit 2511 (`sd-cpp` CUDA)** — downloads the prebuilt CUDA `sd-cli` from Release `v0.1.0` (~10s) and benchmarks Dense vs `QWEN_MASKPOOL=1` | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ultimopl/maskpool-diff/blob/main/notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb) |
 
 ### Validated Results on NVIDIA Tesla T4 (14.6 GB VRAM, CUDA 13.0)
-Speedups on NVIDIA CUDA closely match AMD BC-250 Vulkan (raw metrics: [results/nvidia_rdflow_results.json](results/nvidia_rdflow_results.json), [results/nvidia_qwen_results.json](results/nvidia_qwen_results.json)):
+Speedups on NVIDIA CUDA closely match AMD BC-250 Vulkan (raw metrics: [results/nvidia_rdflow_results.json](results/nvidia_rdflow_results.json), [results/nvidia_qwen_results.json](results/nvidia_qwen_results.json), [results/nvidia_qwen_prebuilt_cuda_results.json](results/nvidia_qwen_prebuilt_cuda_results.json)):
 
 | Model & Benchmark | Dense | MaskPool-Diff | Active Tokens | Speedup |
 |---|---:|---:|---:|---:|
-| **Qwen-Image-Edit 2511** (`512×640`, `Q4_0`, Steps 2–4) | 4.87 s/it | **2.54 s/it** | 623 / 1280 (48.8%) | **1.92×** |
+| **Qwen-Image-Edit 2511** (`512×640`, `Q4_0`, prebuilt `v0.1.0` CUDA binary, Steps 2–4) | 4.81 s/it | **2.56 s/it** | 623 / 1280 (48.8%) | **1.88×** (`1.26×` wall, 53s setup) |
+| **Qwen-Image-Edit 2511** (`512×640`, `Q4_0`, source-built CUDA, Steps 2–4) | 4.87 s/it | **2.54 s/it** | 623 / 1280 (48.8%) | **1.92×** |
 | **RD-Flow-64 Golden Sword** (Step-1 B/W Mask, `dil=1`) | 2.18 s | **1.28 s** | 84 / 256 (32.8%) | **1.70×** |
 | **RD-Flow-64 Golden Sword** (Auto-Silhouette `dil=0` / `dil=1`) | 1.90 s | **1.31 s / 1.44 s** | 40 / 78 of 256 | **1.45× / 1.31×** |
 | **RD-Flow-64 12-Character Sweep** (`dil=0` / `dil=1`) | 2.08–2.21 s | **1.60–2.02 s** | 91–213 / 256 | **1.05–1.32×** (`dil=0`) |
@@ -216,6 +217,14 @@ uv run pytest -q
 The tests use CPU PyTorch and a small stand-in for RD Flow. They exercise
 mask selection, dense fallback, layer scheduling, pooling, and scattering
 without downloading model weights.
+
+### Reproducible Paired Benchmark Harness (`benchmarks/run_bench.py`)
+
+Run paired Dense vs MaskPool generations with automated foreground SSIM, Alpha IoU, RGB MAE, and dense-fallback overhead reporting (example BC-250 CPU report: [results/bc250_pytorch_rdflow_report.json](results/bc250_pytorch_rdflow_report.json) — `1.36×` median pooled speedup, `-0.55%` fallback overhead, bit-exact adaptive fallback on wide silhouettes):
+
+```bash
+uv run python benchmarks/run_bench.py --backend pytorch-rdflow --rdflow-dir ~/rd-flow-64 --min-savings 0.15 --out-dir out/bench_cpu
+```
 
 ## Usage
 

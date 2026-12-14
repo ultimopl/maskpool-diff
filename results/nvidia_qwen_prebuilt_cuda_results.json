@@ -1,0 +1,51 @@
+{
+  "timestamp_utc": "2026-12-14T12:35:09Z",
+  "binary": "maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz (Release v0.1.0, GitHub Actions CUDA 12.6)",
+  "gpu": "Tesla T4",
+  "vram_gb": 14.6,
+  "host_cuda": "13.0",
+  "setup_s": 53.3,
+  "weights_dl_s": 151.0,
+  "resolution": "512x640",
+  "model": "qwen-image-edit-2511-Q4_0.gguf + Lightning-4steps-V1.0-bf16",
+  "seed": 42,
+  "dense": {
+    "mean_sit": 4.807,
+    "samp_s": 76.59,
+    "wall_s": 113.25,
+    "kept": 1280,
+    "total_tok": 1280,
+    "kept_pct": 100.0,
+    "step_s": {
+      "1": 62.18,
+      "2": 4.83,
+      "3": 4.8,
+      "4": 4.79
+    }
+  },
+  "maskpool": {
+    "mean_sit": 2.56,
+    "samp_s": 64.93,
+    "wall_s": 90.02,
+    "kept": 623,
+    "total_tok": 1280,
+    "kept_pct": 48.8,
+    "step_s": {
+      "1": 57.25,
+      "2": 2.63,
+      "3": 2.55,
+      "4": 2.5
+    }
+  },
+  "speedup_step": 1.88,
+  "speedup_samp": 1.18,
+  "speedup_wall": 1.26,
+  "quality_vs_dense": {
+    "fg_ssim": 0.7784,
+    "alpha_iou": null,
+    "fg_rgb_mae": 11.31,
+    "bg_artifact_px": 0,
+    "blank_output": false,
+    "exact_match": false
+  }
+}
