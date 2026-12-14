@@ -1,5 +1,8 @@
 # maskpool-diff
 
+[![Made with Gemini Neon](https://img.shields.io/badge/Made%20with-Gemini%20Neon-8E75B2?logo=googlegemini&logoColor=white)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 **Zero-training background token pooling for Diffusion Transformers (DiT / Flow models).**
 
 When generating sprites, characters, or isolated objects on transparent or solid backgrounds, Diffusion Transformers waste **40–75% of their compute** running global self-attention and MLP layers over empty background patches.
@@ -163,6 +166,18 @@ Run and benchmark MaskPool-Diff directly on NVIDIA GPUs (**Free T4 16GB**, **L4*
 |---|---|---|
 | [notebooks/01_rdflow64_nvidia_benchmark.ipynb](notebooks/01_rdflow64_nvidia_benchmark.ipynb) | **RD-Flow-64 (PyTorch CUDA)** — single-sprite mode breakdown, 12-character silhouette sweep (`dil=1` vs `dil=0`), and Step-1 B/W binary mask | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ultimopl/maskpool-diff/blob/main/notebooks/01_rdflow64_nvidia_benchmark.ipynb) |
 | [notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb](notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb) | **Qwen-Image-Edit 2511 (`sd-cpp` CUDA)** — builds `sd-cli` with `-DSD_CUDA=ON`, applies the MaskPool patch, and benchmarks Dense vs `QWEN_MASKPOOL=1` | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ultimopl/maskpool-diff/blob/main/notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb) |
+
+### Validated Results on NVIDIA Tesla T4 (14.6 GB VRAM, CUDA 13.0)
+Speedups on NVIDIA CUDA closely match AMD BC-250 Vulkan (raw metrics: [results/nvidia_rdflow_results.json](results/nvidia_rdflow_results.json), [results/nvidia_qwen_results.json](results/nvidia_qwen_results.json)):
+
+| Model & Benchmark | Dense | MaskPool-Diff | Active Tokens | Speedup |
+|---|---:|---:|---:|---:|
+| **Qwen-Image-Edit 2511** (`512×640`, `Q4_0`, Steps 2–4) | 4.87 s/it | **2.54 s/it** | 623 / 1280 (48.8%) | **1.92×** |
+| **RD-Flow-64 Golden Sword** (Step-1 B/W Mask, `dil=1`) | 2.18 s | **1.28 s** | 84 / 256 (32.8%) | **1.70×** |
+| **RD-Flow-64 Golden Sword** (Auto-Silhouette `dil=0` / `dil=1`) | 1.90 s | **1.31 s / 1.44 s** | 40 / 78 of 256 | **1.45× / 1.31×** |
+| **RD-Flow-64 12-Character Sweep** (`dil=0` / `dil=1`) | 2.08–2.21 s | **1.60–2.02 s** | 91–213 / 256 | **1.05–1.32×** (`dil=0`) |
+
+![NVIDIA Tesla T4 Qwen-Image-Edit 2511 Comparison](results/nvidia_qwen_compare.png)
 
 ---
 
