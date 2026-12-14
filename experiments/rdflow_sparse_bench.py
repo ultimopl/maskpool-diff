@@ -178,8 +178,9 @@ def make_auto_sparse_forward(
                 dropped_p = ~text_mask.any(1)
                 t_clean = torch.where(dropped_p[:, None, None], torch.zeros_like(text), text)
                 pooled_p = (t_clean * text_mask[..., None]).sum(1) / text_mask.sum(1, keepdim=True).clamp_min(1)
+                cond_pooled = pooled_p[~dropped_p] if (~dropped_p).any() else pooled_p
                 m16 = silhouette_predictor.predict_mask16(
-                    pooled_p.to(next(silhouette_predictor.parameters()).device),
+                    cond_pooled.to(next(silhouette_predictor.parameters()).device),
                     thresh=predictor_thresh,
                     dilation=dilation,
                 ).to(x_t.device)

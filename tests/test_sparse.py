@@ -250,6 +250,41 @@ def test_bw_mask_and_micro_predictor_step1_sparse(inputs, tmp_path):
     assert st_p["mask_source"] == "predicted_bw"
     assert seen_lens == [3 + 36 + 1]
 
+    # 3. CFG batch [cond, uncond(text_mask all False)] must exclude zeroed uncond row from predictor
+    class _CondOnlyPredictor(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+            self.seen_batches = []
+
+        def predict_mask16(self, pooled_text, thresh=0.5, dilation=1, min_active=16):
+            self.seen_batches.append(pooled_text.detach().clone())
+            out = torch.zeros((16, 16), dtype=torch.bool)
+            out[4:8, 4:8] = True
+            return out
+
+    cfg_pred = _CondOnlyPredictor()
+    tokens_b2 = torch.zeros(2, 256, 4)
+    model_b2 = _make_toy_model(tokens_b2)
+    fwd_cfg, st_cfg = make_auto_sparse_forward(
+        model_b2, Mock(), steps=4, warmup_steps=4, tail_steps=1, dilation=0, silhouette_predictor=cfg_pred
+    )
+    text_b2 = torch.stack([emb, torch.zeros_like(emb)], dim=0)  # [2, 1, 4]
+    mask_b2 = torch.tensor([[True], [False]])  # row 0 = cond, row 1 = CFG uncond
+    fwd_cfg(
+        x_t=torch.zeros(2, 64, 64, 4),
+        t=torch.zeros(2),
+        style=torch.zeros(2, dtype=torch.long),
+        source=torch.zeros(2, dtype=torch.long),
+        text=text_b2,
+        text_mask=mask_b2,
+        sc=None,
+    )
+    assert st_cfg["mask_source"] == "predicted_bw"
+    assert len(cfg_pred.seen_batches) == 1
+    assert cfg_pred.seen_batches[0].shape == (1, 4)
+    assert torch.allclose(cfg_pred.seen_batches[0], emb)
+
 
 def _make_toy_model(tokens, block_fn=None):
     if block_fn is None:

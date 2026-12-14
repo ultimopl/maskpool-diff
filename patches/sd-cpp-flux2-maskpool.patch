@@ -1,0 +1,343 @@
+diff --git a/src/model/diffusion/flux.hpp b/src/model/diffusion/flux.hpp
+index 5b3f443..557c8c8 100644
+--- a/src/model/diffusion/flux.hpp
++++ b/src/model/diffusion/flux.hpp
+@@ -1290,7 +1290,14 @@ namespace Flux {
+                                          std::vector<int> skip_layers                   = {},
+                                          ggml_tensor* pulid_id                          = nullptr,
+                                          float pulid_id_weight                          = 1.0f,
+-                                         const FluxImageBlockProcessor* image_processor = nullptr) {
++                                         const FluxImageBlockProcessor* image_processor = nullptr,
++                                         ggml_tensor* sparse_keep                       = nullptr,
++                                         ggml_tensor* sparse_drop                       = nullptr,
++                                         ggml_tensor* sparse_bg_w                       = nullptr,
++                                         ggml_tensor* sparse_scatter                    = nullptr,
++                                         ggml_tensor* sparse_keep_mask                  = nullptr,
++                                         ggml_tensor* sparse_drop_mask                  = nullptr,
++                                         float sparse_sigma                             = 1.0f) {
+             GGML_ASSERT(x->ne[3] == 1);
+ 
+             int64_t W      = x->ne[0];
+@@ -1300,8 +1307,13 @@ namespace Flux {
+             int pad_h      = (patch_size - H % patch_size) % patch_size;
+             int pad_w      = (patch_size - W % patch_size) % patch_size;
+ 
+-            auto img           = DiT::pad_and_patchify(ctx, x, patch_size, patch_size);
+-            int64_t img_tokens = img->ne[1];
++            auto img             = DiT::pad_and_patchify(ctx, x, patch_size, patch_size);
++            auto img_orig        = img;
++            ggml_tensor* bg_pool = nullptr;
++            int64_t img_tokens   = img->ne[1];
++            const bool use_sparse = sparse_keep != nullptr && sparse_drop != nullptr &&
++                                    sparse_bg_w != nullptr && sparse_scatter != nullptr &&
++                                    ref_latents.empty() && c_concat == nullptr;
+ 
+             if (config.version == VERSION_FLUX_FILL) {
+                 GGML_ASSERT(c_concat != nullptr);
+@@ -1330,7 +1342,14 @@ namespace Flux {
+                 img          = ggml_concat(ctx->ggml_ctx, img, control, 0);
+             }
+ 
+-            if (ref_latents.size() > 0) {
++            if (use_sparse) {
++                auto g     = ctx->ggml_ctx;
++                auto keep  = ggml_get_rows(g, img_orig, sparse_keep);
++                auto drop  = ggml_get_rows(g, img_orig, sparse_drop);
++                auto dropT = ggml_cont(g, ggml_transpose(g, drop));
++                bg_pool    = ggml_mul_mat(g, dropT, sparse_bg_w);  // [C*ps*ps, 1, 1]
++                img        = ggml_concat(g, keep, bg_pool, 1);     // [C*ps*ps, K+1, 1]
++            } else if (ref_latents.size() > 0) {
+                 for (ggml_tensor* ref : ref_latents) {
+                     ref = DiT::pad_and_patchify(ctx, ref, patch_size, patch_size);
+                     img = ggml_concat(ctx->ggml_ctx, img, ref, 1);
+@@ -1340,7 +1359,20 @@ namespace Flux {
+             auto out = forward_orig(ctx, img, context, timestep, y, guidance, pe, mod_index_arange, skip_layers,
+                                     pulid_id, pulid_id_weight, image_processor);  // [N, num_tokens, C * patch_size * patch_size]
+ 
+-            if (out->ne[1] > img_tokens) {
++            if (use_sparse) {
++                auto g             = ctx->ggml_ctx;
++                auto out_keep_scat = ggml_get_rows(g, out, sparse_scatter);
++                if (sparse_keep_mask != nullptr && sparse_drop_mask != nullptr && bg_pool != nullptr) {
++                    auto v_bg   = ggml_cont(g, ggml_view_3d(g, out, out->ne[0], 1, out->ne[2],
++                                                            out->nb[1], out->nb[2], sparse_keep->ne[0] * out->nb[1]));
++                    auto x0_bg  = ggml_sub(g, bg_pool, ggml_scale(g, v_bg, sparse_sigma));
++                    auto v_drop = ggml_scale(g, ggml_sub(g, img_orig, x0_bg), 1.0f / std::max(sparse_sigma, 1e-4f));
++                    out         = ggml_add(g, ggml_mul(g, out_keep_scat, sparse_keep_mask),
++                                           ggml_mul(g, v_drop, sparse_drop_mask));
++                } else {
++                    out = out_keep_scat;
++                }
++            } else if (out->ne[1] > img_tokens) {
+                 out = ggml_view_3d(ctx->ggml_ctx, out, out->ne[0], img_tokens, out->ne[2], out->nb[1], out->nb[2], 0);
+                 out = ggml_cont(ctx->ggml_ctx, out);
+             }
+@@ -1363,7 +1395,14 @@ namespace Flux {
+                              std::vector<int> skip_layers                   = {},
+                              ggml_tensor* pulid_id                          = nullptr,
+                              float pulid_id_weight                          = 1.0f,
+-                             const FluxImageBlockProcessor* image_processor = nullptr) {
++                             const FluxImageBlockProcessor* image_processor = nullptr,
++                             ggml_tensor* sparse_keep                       = nullptr,
++                             ggml_tensor* sparse_drop                       = nullptr,
++                             ggml_tensor* sparse_bg_w                       = nullptr,
++                             ggml_tensor* sparse_scatter                    = nullptr,
++                             ggml_tensor* sparse_keep_mask                  = nullptr,
++                             ggml_tensor* sparse_drop_mask                  = nullptr,
++                             float sparse_sigma                             = 1.0f) {
+             // Forward pass of DiT.
+             // x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
+             // timestep: (N,) tensor of diffusion timesteps
+@@ -1404,7 +1443,14 @@ namespace Flux {
+                                            skip_layers,
+                                            pulid_id,
+                                            pulid_id_weight,
+-                                           image_processor);
++                                           image_processor,
++                                           sparse_keep,
++                                           sparse_drop,
++                                           sparse_bg_w,
++                                           sparse_scatter,
++                                           sparse_keep_mask,
++                                           sparse_drop_mask,
++                                           sparse_sigma);
+             }
+         }
+     };
+@@ -1423,6 +1469,16 @@ namespace Flux {
+         SDVersion version;
+         bool use_mask = true;
+ 
++        // MaskPool-Diff state for Flux.2 / Flux.2-klein (env-controlled)
++        float mp_prev_sigma_    = -1.0f;
++        int64_t mp_cached_w_    = 0;
++        int64_t mp_cached_h_    = 0;
++        bool mp_mask_ready_     = false;
++        std::vector<int32_t> mp_keep_idx_;
++        std::vector<int32_t> mp_drop_idx_;
++        sd::Tensor<float> mp_pe_, mp_bg_w_, mp_keep_mask_, mp_drop_mask_;
++        sd::Tensor<int32_t> mp_keep_t_, mp_drop_t_, mp_scatter_t_;
++
+         FluxRunner(ggml_backend_t backend,
+                    const String2TensorStorage& tensor_storage_map      = {},
+                    const std::string prefix                            = "",
+@@ -1572,7 +1628,7 @@ namespace Flux {
+             pe_key.add(version).add_shape(x).add_shape(context).add(config.patch_size).add(txt_arange_dims);
+             pe_key.add_shapes(ref_latents).add(ref_index_mode).add(config.ref_index_scale).add(config.theta).add(config.axes_dim);
+             pe_key.add(circular_x_enabled).add(circular_y_enabled);
+-            auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
++            const auto& full_pe = pe_cache_.get_or_create(pe_key, [&]() {
+                 auto pe_vec     = finish_rope_pe(Rope::gen_flux_pe(static_cast<int>(x->ne[1]),
+                                                                    static_cast<int>(x->ne[0]),
+                                                                    config.patch_size,
+@@ -1587,7 +1643,49 @@ namespace Flux {
+                                                                    sd_version_is_longcat(version)));
+                 int64_t pos_len = static_cast<int64_t>(pe_vec.size() / config.axes_dim_sum / 2);
+                 return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, pos_len}, std::move(pe_vec));
+-            }));
++            });
++
++            ggml_tensor* pe               = nullptr;
++            ggml_tensor* sparse_keep      = nullptr;
++            ggml_tensor* sparse_drop      = nullptr;
++            ggml_tensor* sparse_bg_w      = nullptr;
++            ggml_tensor* sparse_scatter   = nullptr;
++            ggml_tensor* sparse_keep_mask = nullptr;
++            ggml_tensor* sparse_drop_mask = nullptr;
++            float cur_sigma               = timesteps_tensor.numel() > 0 ? timesteps_tensor[0] : 1.0f;
++            if (cur_sigma > 1.5f) {
++                cur_sigma /= 1000.0f;
++            }
++
++            if (mp_mask_ready_ && sd_version_is_flux2(version) && ref_latents.empty() && c_concat == nullptr &&
++                x->ne[0] == mp_cached_w_ && x->ne[1] == mp_cached_h_ &&
++                !mp_keep_idx_.empty() && !mp_drop_idx_.empty()) {
++                const int64_t K         = (int64_t)mp_keep_idx_.size();
++                const int64_t n_txt     = context->ne[1];
++                const int64_t pe_stride = 2 * config.axes_dim_sum;
++                const int64_t sp_pos    = n_txt + K + 1;
++                mp_pe_                  = sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, sp_pos});
++                const float* fpe        = full_pe.data();
++                float* dpe              = mp_pe_.data();
++                auto copy_pos           = [&](int64_t dst_p, int64_t src_p) {
++                    std::memcpy(dpe + dst_p * pe_stride, fpe + src_p * pe_stride, sizeof(float) * (size_t)pe_stride);
++                };
++                for (int64_t i = 0; i < n_txt; ++i)
++                    copy_pos(i, i);
++                for (int64_t k = 0; k < K; ++k)
++                    copy_pos(n_txt + k, n_txt + mp_keep_idx_[(size_t)k]);
++                copy_pos(n_txt + K, n_txt + mp_drop_idx_[0]);
++
++                pe               = make_input(mp_pe_);
++                sparse_keep      = make_input(mp_keep_t_);
++                sparse_drop      = make_input(mp_drop_t_);
++                sparse_bg_w      = make_input(mp_bg_w_);
++                sparse_scatter   = make_input(mp_scatter_t_);
++                sparse_keep_mask = make_input(mp_keep_mask_);
++                sparse_drop_mask = make_input(mp_drop_mask_);
++            } else {
++                pe = make_input(full_pe);
++            }
+ 
+             if (version == VERSION_CHROMA_RADIANCE) {
+                 int patch_size     = config.patch_size;
+@@ -1620,7 +1718,14 @@ namespace Flux {
+                                             skip_layers,
+                                             pulid_id,
+                                             pulid_id_weight,
+-                                            image_processor);
++                                            image_processor,
++                                            sparse_keep,
++                                            sparse_drop,
++                                            sparse_bg_w,
++                                            sparse_scatter,
++                                            sparse_keep_mask,
++                                            sparse_drop_mask,
++                                            cur_sigma);
+ 
+             ggml_build_forward_expand(gf, out);
+ 
+@@ -1646,11 +1751,143 @@ namespace Flux {
+             // y: [N, adm_in_channels] or [1, adm_in_channels]
+             // guidance: [N, ]
+             // pulid_id: empty (no injection) or [N, num_id_tokens=32, kv_dim=2048]
++            const bool mp_enabled = []() {
++                const char* e = getenv("FLUX2_MASKPOOL");
++                return e != nullptr && atoi(e) != 0;
++            }();
++            float cur_sigma = timesteps.numel() > 0 ? timesteps[0] : 1.0f;
++            if (cur_sigma > 1.5f) {
++                cur_sigma /= 1000.0f;
++            }
++            if (!mp_enabled || cur_sigma >= mp_prev_sigma_ - 1e-4f ||
++                x.shape()[0] != mp_cached_w_ || x.shape()[1] != mp_cached_h_) {
++                mp_mask_ready_ = false;
++            }
++
+             auto get_graph = [&]() -> ggml_cgraph* {
+                 return build_graph(x, timesteps, context, c_concat, y, guidance, ref_latents, ref_index_mode, skip_layers, pulid_id, pulid_id_weight, image_processor);
+             };
+ 
+             auto result = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
++
++            if (mp_enabled && !mp_mask_ready_ && sd_version_is_flux2(version) &&
++                ref_latents.empty() && c_concat.empty() &&
++                (x.shape()[0] % config.patch_size == 0) && (x.shape()[1] % config.patch_size == 0)) {
++                const float mp_thresh = []() {
++                    const char* e = getenv("FLUX2_MASKPOOL_THRESH");
++                    return e != nullptr ? (float)atof(e) : 0.45f;
++                }();
++                const int mp_dil = []() {
++                    const char* e = getenv("FLUX2_MASKPOOL_DIL");
++                    return e != nullptr ? atoi(e) : 2;
++                }();
++                const float mp_min_sav = []() {
++                    const char* e = getenv("FLUX2_MASKPOOL_MIN_SAVINGS");
++                    return e != nullptr ? (float)atof(e) : 0.15f;
++                }();
++
++                const int64_t W    = x.shape()[0];
++                const int64_t H    = x.shape()[1];
++                const int64_t C    = x.shape()[2];
++                const int64_t ps   = config.patch_size;
++                const int64_t wlen = W / ps;
++                const int64_t hlen = H / ps;
++                const int64_t ntok = wlen * hlen;
++                const int64_t pdim = C * ps * ps;
++                const float* xdata = x.data();
++                const float* vdata = result.data();
++
++                // Estimate x0_hat = x - sigma * v_pred and average 4 corner patches as BG reference
++                std::vector<float> bg_ref((size_t)pdim, 0.0f);
++                const int64_t corners[4][2] = {{0, 0}, {wlen - 1, 0}, {0, hlen - 1}, {wlen - 1, hlen - 1}};
++                for (int ci = 0; ci < 4; ++ci) {
++                    int64_t cpx = corners[ci][0], cpy = corners[ci][1];
++                    size_t k = 0;
++                    for (int64_t c = 0; c < C; ++c)
++                        for (int64_t dy = 0; dy < ps; ++dy)
++                            for (int64_t dx = 0; dx < ps; ++dx) {
++                                int64_t off = (cpx * ps + dx) + W * ((cpy * ps + dy) + H * c);
++                                bg_ref[k++] += 0.25f * (xdata[off] - cur_sigma * vdata[off]);
++                            }
++                }
++
++                std::vector<uint8_t> mask((size_t)ntok, 0);
++                float rms_min = 1e9f, rms_max = 0.0f;
++                for (int64_t py = 0; py < hlen; ++py) {
++                    for (int64_t px = 0; px < wlen; ++px) {
++                        double sse = 0.0;
++                        size_t k   = 0;
++                        for (int64_t c = 0; c < C; ++c) {
++                            for (int64_t dy = 0; dy < ps; ++dy) {
++                                for (int64_t dx = 0; dx < ps; ++dx) {
++                                    int64_t off = (px * ps + dx) + W * ((py * ps + dy) + H * c);
++                                    double x0   = (double)xdata[off] - (double)cur_sigma * (double)vdata[off];
++                                    double d    = x0 - (double)bg_ref[k++];
++                                    sse += d * d;
++                                }
++                            }
++                        }
++                        float rms = (float)std::sqrt(sse / (double)pdim);
++                        rms_min   = std::min(rms_min, rms);
++                        rms_max   = std::max(rms_max, rms);
++                        if (rms > mp_thresh) {
++                            mask[(size_t)(py * wlen + px)] = 1;
++                        }
++                    }
++                }
++                for (int d = 0; d < mp_dil; ++d) {
++                    std::vector<uint8_t> next = mask;
++                    for (int64_t py = 0; py < hlen; ++py)
++                        for (int64_t px = 0; px < wlen; ++px)
++                            if (mask[(size_t)(py * wlen + px)])
++                                for (int dy = -1; dy <= 1; ++dy)
++                                    for (int dx = -1; dx <= 1; ++dx) {
++                                        int64_t ny = py + dy, nx = px + dx;
++                                        if (ny >= 0 && ny < hlen && nx >= 0 && nx < wlen)
++                                            next[(size_t)(ny * wlen + nx)] = 1;
++                                    }
++                    mask = std::move(next);
++                }
++
++                mp_keep_idx_.clear();
++                mp_drop_idx_.clear();
++                for (int64_t idx = 0; idx < ntok; ++idx) {
++                    if (mask[(size_t)idx])
++                        mp_keep_idx_.push_back((int32_t)idx);
++                    else
++                        mp_drop_idx_.push_back((int32_t)idx);
++                }
++
++                const float savings = (float)mp_drop_idx_.size() / (float)ntok;
++                if (mp_keep_idx_.size() >= 16 && mp_drop_idx_.size() >= 16 && savings >= mp_min_sav) {
++                    const int64_t K = (int64_t)mp_keep_idx_.size();
++                    const int64_t D = (int64_t)mp_drop_idx_.size();
++                    std::vector<int32_t> scatter_idx((size_t)ntok, (int32_t)K);
++                    for (int64_t k = 0; k < K; ++k)
++                        scatter_idx[(size_t)mp_keep_idx_[(size_t)k]] = (int32_t)k;
++
++                    mp_keep_t_    = sd::Tensor<int32_t>({K, 1}, mp_keep_idx_);
++                    mp_drop_t_    = sd::Tensor<int32_t>({D, 1}, mp_drop_idx_);
++                    mp_scatter_t_ = sd::Tensor<int32_t>({ntok, 1}, scatter_idx);
++                    mp_bg_w_      = sd::Tensor<float>({D, 1, 1});
++                    std::fill(mp_bg_w_.data(), mp_bg_w_.data() + D, 1.0f / (float)D);
++                    mp_keep_mask_ = sd::Tensor<float>({1, ntok, 1});
++                    mp_drop_mask_ = sd::Tensor<float>({1, ntok, 1});
++                    for (int64_t idx = 0; idx < ntok; ++idx) {
++                        mp_keep_mask_[idx] = mask[(size_t)idx] ? 1.0f : 0.0f;
++                        mp_drop_mask_[idx] = mask[(size_t)idx] ? 0.0f : 1.0f;
++                    }
++                    mp_cached_w_   = W;
++                    mp_cached_h_   = H;
++                    mp_mask_ready_ = true;
++                    LOG_INFO("[MaskPool-Diff Flux2] sigma=%.3f active=%lld + 1 / %lld tokens (%.1f%% saved, rms=[%.3f, %.3f], thresh=%.2f, dil=%d)",
++                             cur_sigma, (long long)K, (long long)ntok, 100.0 * savings, rms_min, rms_max, mp_thresh, mp_dil);
++                } else {
++                    LOG_INFO("[MaskPool-Diff Flux2] dense fallback (active=%zu/%lld, savings=%.1f%%, rms=[%.3f, %.3f], thresh=%.2f)",
++                             mp_keep_idx_.size(), (long long)ntok, 100.0 * savings, rms_min, rms_max, mp_thresh);
++                }
++            }
++            mp_prev_sigma_ = cur_sigma;
+             return result;
+         }
+ 
