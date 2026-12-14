@@ -53,14 +53,33 @@ jobs:
 
       - name: Package Vulkan archive and checksum
         run: |
-          mkdir -p dist/pkg
+          mkdir -p dist/pkg/licenses
           cp sd-cpp/build/bin/sd-cli sd-cpp/build/bin/sd-server dist/pkg/
           cp "$GITHUB_WORKSPACE/LICENSE" "$GITHUB_WORKSPACE/THIRD_PARTY_NOTICES.md" dist/pkg/
-          tar -C dist/pkg -czf dist/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz sd-cli sd-server LICENSE THIRD_PARTY_NOTICES.md
+          cp sd-cpp/LICENSE dist/pkg/licenses/LICENSE-stable-diffusion.cpp
+          cp sd-cpp/ggml/LICENSE dist/pkg/licenses/LICENSE-ggml
+          cp sd-cpp/thirdparty/LICENSE.darts_clone.txt dist/pkg/licenses/LICENSE-darts_clone.txt
+          cp sd-cpp/thirdparty/oniguruma/COPYING dist/pkg/licenses/COPYING-oniguruma
+          cp sd-cpp/thirdparty/utf8proc/LICENSE.md dist/pkg/licenses/LICENSE-utf8proc.md
+          tar -C dist/pkg -czf dist/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz \
+            sd-cli sd-server LICENSE THIRD_PARTY_NOTICES.md licenses
           cd dist
           sha256sum maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz > SHA256SUMS-vulkan.txt
           ls -lh maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz
           cat SHA256SUMS-vulkan.txt
+
+      - name: Verify bundled license files in Vulkan archive
+        run: |
+          rm -rf dist/verify && mkdir -p dist/verify
+          tar -xzf dist/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz -C dist/verify
+          cmp -s "$GITHUB_WORKSPACE/LICENSE" dist/verify/LICENSE
+          cmp -s "$GITHUB_WORKSPACE/THIRD_PARTY_NOTICES.md" dist/verify/THIRD_PARTY_NOTICES.md
+          cmp -s sd-cpp/LICENSE dist/verify/licenses/LICENSE-stable-diffusion.cpp
+          cmp -s sd-cpp/ggml/LICENSE dist/verify/licenses/LICENSE-ggml
+          cmp -s sd-cpp/thirdparty/LICENSE.darts_clone.txt dist/verify/licenses/LICENSE-darts_clone.txt
+          cmp -s sd-cpp/thirdparty/oniguruma/COPYING dist/verify/licenses/COPYING-oniguruma
+          cmp -s sd-cpp/thirdparty/utf8proc/LICENSE.md dist/verify/licenses/LICENSE-utf8proc.md
+          echo "All bundled license files verified against build sources."
 
       - name: Upload Vulkan archive to GitHub Release
         env:

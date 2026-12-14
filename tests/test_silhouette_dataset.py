@@ -58,14 +58,80 @@ def test_parse_bw_grid16_rejects_malformed(bad_grid):
 
 def test_thin_stroke_preserved_in_mask_loader(tmp_path):
     # 1px vertical stroke on 64x64 image must survive downsampling to 16x16
+    # and file path vs in-memory PIL.Image must produce identical masks.
     img = Image.new("L", (64, 64), 0)
     for y in range(8, 56):
         img.putpixel((32, y), 255)
     p = tmp_path / "thin.png"
     img.save(p)
-    m = load_bw_mask16(p, thresh=0.5, dilation=0)
-    assert m.shape == (16, 16)
-    assert m[2:14, 8].all().item() is True
+    m_path = load_bw_mask16(p, thresh=0.5, dilation=0)
+    m_mem = load_bw_mask16(img, thresh=0.5, dilation=0)
+    assert m_path.shape == (16, 16)
+    assert m_path[2:14, 8].all().item() is True
+    assert torch.equal(m_path, m_mem)
+
+    # Rectangular images (8x64 and 64x8) with 1px strokes: path == in-memory
+    for size, stroke_fn in [
+        ((8, 64), lambda im: [im.putpixel((4, y), 255) for y in range(8, 56)]),
+        ((64, 8), lambda im: [im.putpixel((x, 4), 255) for x in range(8, 56)]),
+    ]:
+        rect = Image.new("L", size, 0)
+        stroke_fn(rect)
+        rp = tmp_path / f"rect_{size[0]}x{size[1]}.png"
+        rect.save(rp)
+        mr_path = load_bw_mask16(rp, thresh=0.5, dilation=0)
+        mr_mem = load_bw_mask16(rect, thresh=0.5, dilation=0)
+        assert mr_path.shape == (16, 16)
+        assert mr_path.any().item() is True
+        assert torch.equal(mr_path, mr_mem)
+
+
+@pytest.mark.parametrize("blank_field", ["id", "prompt", "split", "source", "rights"])
+def test_manifest_rejects_whitespace_only_required_fields(tmp_path, blank_field):
+    grid = _make_grid([(7, 7)])
+    rec = {
+        "id": "ok-1",
+        "prompt": "potion bottle",
+        "split": "train",
+        "source": "manual",
+        "rights": "project-authored",
+        "grid": grid,
+    }
+    rec[blank_field] = "   \t  "
+    manifest = tmp_path / f"blank_{blank_field}.jsonl"
+    manifest.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=blank_field):
+        load_silhouette_manifest(manifest)
+
+
+def test_manifest_requires_exactly_one_of_mask_or_grid(tmp_path):
+    grid = _make_grid([(7, 7)])
+    both = {
+        "id": "dup-source-1",
+        "prompt": "potion bottle",
+        "split": "train",
+        "source": "manual",
+        "rights": "project-authored",
+        "mask": "masks/p.png",
+        "grid": grid,
+    }
+    m_both = tmp_path / "both.jsonl"
+    m_both.write_text(json.dumps(both) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"Line 1 \(id='dup-source-1'\).*exactly one"):
+        load_silhouette_manifest(m_both)
+
+    neither = {k: v for k, v in both.items() if k not in ("mask", "grid")}
+    neither["id"] = "no-source-2"
+    m_neither = tmp_path / "neither.jsonl"
+    m_neither.write_text(json.dumps(neither) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"Line 1 \(id='no-source-2'\).*exactly one"):
+        load_silhouette_manifest(m_neither)
+
+    blank_mask = dict(neither, id="blank-mask-3", mask="   ")
+    m_blank = tmp_path / "blank_mask.jsonl"
+    m_blank.write_text(json.dumps(blank_mask) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"Line 1 \(id='blank-mask-3'\).*mask"):
+        load_silhouette_manifest(m_blank)
 
 
 def test_manifest_detects_prompt_and_group_split_leakage(tmp_path):

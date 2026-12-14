@@ -37,10 +37,10 @@ def load_bw_mask16(mask_source, thresh: float = 0.5, dilation: int = 1, device=N
     """
     if isinstance(mask_source, (str, os.PathLike)):
         img = Image.open(mask_source).convert("L")
-        t = torch.tensor(list(img.getdata()), dtype=torch.float32).view(img.height, img.width) / 255.0
+        t = torch.frombuffer(bytearray(img.tobytes()), dtype=torch.uint8).float().view(img.height, img.width) / 255.0
     elif isinstance(mask_source, Image.Image):
         img = mask_source.convert("L")
-        t = torch.tensor(list(img.getdata()), dtype=torch.float32).view(img.height, img.width) / 255.0
+        t = torch.frombuffer(bytearray(img.tobytes()), dtype=torch.uint8).float().view(img.height, img.width) / 255.0
     elif isinstance(mask_source, torch.Tensor):
         t = mask_source.detach().float()
         if t.ndim == 4:
@@ -126,15 +126,26 @@ def load_silhouette_manifest(
             raise ValueError(f"Line {line_no} of {path} must be a JSON object")
 
         for key in ("id", "prompt", "split", "source", "rights"):
-            if not rec.get(key) or not isinstance(rec[key], str):
+            val = rec.get(key)
+            if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"Line {line_no} of {path} missing non-empty string field '{key}'")
-        if not rec.get("mask") and not rec.get("grid"):
-            raise ValueError(f"Line {line_no} of {path} must provide either 'mask' or 'grid'")
 
-        rec_id = rec["id"]
+        rec_id = rec["id"].strip()
+        has_mask = isinstance(rec.get("mask"), str) and bool(rec["mask"].strip())
+        has_grid = isinstance(rec.get("grid"), str) and bool(rec["grid"].strip())
+        if "mask" in rec and rec["mask"] is not None and not has_mask:
+            raise ValueError(f"Line {line_no} (id='{rec_id}') of {path} has invalid/blank 'mask' field")
+        if "grid" in rec and rec["grid"] is not None and not has_grid:
+            raise ValueError(f"Line {line_no} (id='{rec_id}') of {path} has invalid/blank 'grid' field")
+        if has_mask == has_grid:
+            raise ValueError(
+                f"Line {line_no} (id='{rec_id}') of {path} must provide exactly one of 'mask' or 'grid'"
+            )
+
         if rec_id in seen_ids:
             raise ValueError(f"Duplicate record id '{rec_id}' in {path}")
         seen_ids.add(rec_id)
+        rec["id"] = rec_id
 
         rec_split = rec["split"].strip().lower()
         norm_prompt = " ".join(rec["prompt"].strip().lower().split())
