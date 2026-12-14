@@ -1,0 +1,70 @@
+name: Build Vulkan Binaries (sd-cli & sd-server)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to attach the Vulkan archive to"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x64-vulkan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout maskpool-diff
+        uses: actions/checkout@v4
+
+      - name: Install Vulkan build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential \
+            libvulkan-dev \
+            glslc \
+            spirv-headers \
+            ninja-build \
+            cmake
+
+      - name: Clone stable-diffusion.cpp and apply MaskPool-Diff patches
+        run: |
+          git clone --branch rd-flow-64 https://github.com/jahu00/stable-diffusion.cpp.git sd-cpp
+          cd sd-cpp
+          git checkout 7e14e72
+          git submodule update --init --recursive
+          git apply -p0 "$GITHUB_WORKSPACE/patches/sd-cpp-rdflow-maskpool.patch"
+          git apply -p0 "$GITHUB_WORKSPACE/patches/sd-cpp-qwen-image-maskpool.patch"
+
+      - name: Configure and build sd-cli & sd-server (Vulkan, portable x86_64)
+        run: |
+          cd sd-cpp
+          cmake -B build -G Ninja \
+            -DSD_VULKAN=ON \
+            -DGGML_NATIVE=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target sd-cli sd-server -j "$(nproc)"
+          ls -lh build/bin/sd-cli build/bin/sd-server
+          ldd build/bin/sd-cli
+
+      - name: Package Vulkan archive and checksum
+        run: |
+          mkdir -p dist
+          tar -C sd-cpp/build/bin -czf dist/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz sd-cli sd-server
+          cd dist
+          sha256sum maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz > SHA256SUMS-vulkan.txt
+          ls -lh maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz
+          cat SHA256SUMS-vulkan.txt
+
+      - name: Upload Vulkan archive to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" \
+            dist/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz \
+            dist/SHA256SUMS-vulkan.txt \
+            --clobber

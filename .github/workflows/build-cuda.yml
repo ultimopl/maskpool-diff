@@ -57,6 +57,7 @@ jobs:
           cd sd-cpp
           cmake -B build -G Ninja \
             -DSD_CUDA=ON \
+            -DGGML_NATIVE=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_archs }}"
           cmake --build build --target sd-cli sd-server -j "$(nproc)"
