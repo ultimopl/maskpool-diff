@@ -116,25 +116,39 @@ def make_auto_sparse_forward(
     has_step1_mask = init_mask is not None or silhouette_predictor is not None
     eff_warmup = 0 if has_step1_mask else warmup_steps
 
+    def _init_state_fields(target_state):
+        target_state["step"] = 0
+        target_state["evals"] = 0
+        target_state["sparse_steps"] = 0
+        target_state["total_tokens"] = 256
+        target_state["keep_idx"] = None
+        target_state["drop_idx"] = None
+        target_state["mask16"] = None
+        target_state["mask32"] = None
+        target_state["mask64"] = None
+        target_state["mask_source"] = "auto"
+        target_state["first_sparse_step"] = None
+        target_state["fallback_reason"] = None
+        target_state["_prev_t"] = None
+        target_state["_t_dir"] = 0
+
     if state is None:
-        state = {
-            "step": 0,
-            "sparse_steps": 0,
-            "total_tokens": 256,
-            "keep_idx": None,
-            "drop_idx": None,
-            "mask16": None,
-            "mask32": None,
-            "mask64": None,
-            "mask_source": "auto",
-            "first_sparse_step": None,
-            "fallback_reason": None,
-        }
+        state = {}
+        _init_state_fields(state)
     else:
+        state.setdefault("step", 0)
+        state.setdefault("evals", 0)
         state.setdefault("sparse_steps", 0)
         state.setdefault("total_tokens", 256)
         state.setdefault("first_sparse_step", None)
         state.setdefault("fallback_reason", None)
+        state.setdefault("_prev_t", None)
+        state.setdefault("_t_dir", 0)
+
+    def _reset_run():
+        _init_state_fields(state)
+
+    state["reset"] = _reset_run
 
     def _set_mask16(mask16_dil, source_name):
         if mask16_dil.sum() < 16:
@@ -150,7 +164,40 @@ def make_auto_sparse_forward(
         state["mask_source"] = source_name
 
     def auto_sparse_forward(self, x_t, t, style, source, text, text_mask, pal=None, attrs=None, sc=None, bg=None):
-        state["step"] += 1
+        cur_t = float(t.reshape(-1)[0].item()) if (t is not None and t.numel() > 0) else None
+        prev_t = state.get("_prev_t")
+        t_dir = state.get("_t_dir", 0)
+
+        # Automatically reset per-run state when a new sampling trajectory starts:
+        # 1) timestep direction reverses (e.g. Run 2 restarts at t=0 after Run 1 ended at t=0.94), or
+        # 2) previous run already reached `steps` and a new step arrives.
+        same_nonzero_t = (
+            cur_t is not None
+            and prev_t is not None
+            and abs(cur_t - prev_t) <= 1e-5
+            and abs(cur_t) > 1e-7
+        )
+        if state["step"] > 0:
+            reversed_t = (
+                cur_t is not None
+                and prev_t is not None
+                and t_dir != 0
+                and (cur_t - prev_t) * t_dir < -1e-5
+            )
+            finished_prev = state["step"] >= steps and not same_nonzero_t
+            if reversed_t or finished_prev:
+                _reset_run()
+                prev_t = None
+                t_dir = 0
+                same_nonzero_t = False
+
+        if cur_t is not None and prev_t is not None and abs(cur_t - prev_t) > 1e-5 and t_dir == 0:
+            state["_t_dir"] = 1 if cur_t > prev_t else -1
+
+        state["evals"] = state.get("evals", 0) + 1
+        if not same_nonzero_t or state["step"] == 0:
+            state["step"] += 1
+        state["_prev_t"] = cur_t
         s = state["step"]
         n_layers = len(self.core) if hasattr(self, "core") else None
         if n_layers is not None:

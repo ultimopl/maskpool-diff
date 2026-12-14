@@ -1,7 +1,7 @@
 """ComfyUI custom nodes for interactive MaskPool-Diff workflows.
 
 Includes:
-  - MaskPoolPatch: apply MaskPool-Diff to a local model (bw_model defaults to 'none')
+  - MaskPoolPatch: apply MaskPool-Diff to a local RD-Flow model without mutating shared branches
   - MaskPoolInspectMask: inspect/output the exact mask used or generated after sampling
   - MaskPoolPredictMask: <1 ms Stage-1 B/W silhouette predictor for pre-sampling edits
   - MaskPoolRemoteGenerate: call a local, BC-250 LAN, or Google Colab sd-server endpoint
@@ -41,6 +41,31 @@ SERVER_PRESETS: dict[str, str] = {
 }
 
 
+class _MaskPoolModelProxy:
+    """Branch-local model proxy that overrides forward() without mutating the shared model."""
+
+    def __init__(self, wrapped: Any, sparse_forward: Any):
+        object.__setattr__(self, "_wrapped", wrapped)
+        object.__setattr__(self, "_sparse_forward", sparse_forward)
+
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        return object.__getattribute__(self, "_sparse_forward")(*args, **kwargs)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.forward(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_wrapped"), name)
+
+
+def _is_rdflow_compatible(target: Any) -> bool:
+    """Check whether a model object matches the RD-Flow-64 Hourglass-DiT interface."""
+    return all(
+        hasattr(target, attr)
+        for attr in ("forward", "core", "cfg", "down0", "down1", "up1", "up0", "inp", "x_head")
+    )
+
+
 def _extract_pooled_text_from_conditioning(conditioning: Any) -> torch.Tensor | None:
     """Best-effort extraction of [B, D] pooled text embedding from ComfyUI CONDITIONING."""
     if conditioning is None:
@@ -76,13 +101,24 @@ def _load_predictor_with_meta(bw_model: str) -> tuple[MicroSilhouettePredictor |
 
 
 def _validate_server_url(server_preset: str, server_url: str) -> str:
-    url = (server_url or "").strip()
-    if not url:
-        url = SERVER_PRESETS.get(server_preset, "")
-    if not url:
-        raise ValueError(
-            f"server_url is required when server_preset='{server_preset}' (e.g. your Colab tunnel https://... URL)"
-        )
+    """Resolve and validate the target server URL.
+
+    Preset 'local' and 'bc250' always resolve to their fixed endpoints so switching
+    presets never accidentally routes requests or credentials to a stale custom URL.
+    'colab_custom' requires an explicit http:// or https:// server_url.
+    """
+    if server_preset not in SERVER_PRESETS:
+        raise ValueError(f"Unknown server_preset '{server_preset}'; expected one of {sorted(SERVER_PRESETS)}")
+
+    if server_preset == "colab_custom":
+        url = (server_url or "").strip()
+        if not url:
+            raise ValueError(
+                "server_url is required when server_preset='colab_custom' (e.g. your Colab tunnel https://... URL)"
+            )
+    else:
+        url = SERVER_PRESETS[server_preset]
+
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"Invalid server_url '{url}': expected http:// or https:// URL with host")
@@ -90,7 +126,7 @@ def _validate_server_url(server_preset: str, server_url: str) -> str:
 
 
 class MaskPoolPatch:
-    """Apply MaskPool-Diff to a loaded model with optional B/W model or manual mask."""
+    """Apply MaskPool-Diff to a loaded RD-Flow model with optional B/W model or manual mask."""
 
     CATEGORY = "MaskPool-Diff"
     FUNCTION = "apply"
@@ -116,6 +152,7 @@ class MaskPoolPatch:
             },
             "optional": {
                 "manual_mask": ("MASK",),
+                "dilate_manual_mask": ("BOOLEAN", {"default": False}),
                 "conditioning": ("CONDITIONING",),
             },
         }
@@ -134,6 +171,7 @@ class MaskPoolPatch:
         min_savings: float = 0.15,
         show_mask: bool = False,
         manual_mask: torch.Tensor | None = None,
+        dilate_manual_mask: bool = False,
         conditioning: Any = None,
     ) -> dict[str, Any] | tuple[Any, dict[str, Any], torch.Tensor]:
         predictor: MicroSilhouettePredictor | None = None
@@ -141,14 +179,18 @@ class MaskPoolPatch:
         pre_mask16: torch.Tensor | None = None
         init_mask = None
 
+        # Avoid double-dilating masks that arrive from MaskPoolPredictMask or MaskEditor
+        # unless the user explicitly enables dilate_manual_mask.
+        eff_dilation = dilation if (manual_mask is None or dilate_manual_mask) else 0
+
         if manual_mask is not None:
             init_mask = manual_mask
-            pre_mask16 = load_bw_mask16(manual_mask, thresh=0.5, dilation=dilation)
+            pre_mask16 = load_bw_mask16(manual_mask, thresh=0.5, dilation=eff_dilation)
         elif bw_model and bw_model != "none":
             predictor, pred_meta = _load_predictor_with_meta(bw_model)
             pooled = _extract_pooled_text_from_conditioning(conditioning)
             if pooled is not None and predictor is not None and pooled.shape[-1] == predictor.text_dim:
-                pre_mask16 = predictor.predict_mask16(pooled, thresh=thresh, dilation=dilation)
+                pre_mask16 = predictor.predict_mask16(pooled, thresh=thresh, dilation=eff_dilation)
 
         mode = "bw" if init_mask is not None else ("predict" if predictor is not None else "auto")
         cfg = MaskPoolConfig(
@@ -157,7 +199,7 @@ class MaskPoolPatch:
             warmup_steps=warmup_steps,
             tail_steps=tail_steps,
             alpha_thresh=thresh,
-            dilation=dilation,
+            dilation=eff_dilation,
             layer_start=layer_start,
             layer_end=layer_end,
             init_mask=init_mask,
@@ -166,10 +208,12 @@ class MaskPoolPatch:
             min_savings=min_savings,
         )
 
-        # Clone shallow wrapper if ComfyUI ModelPatcher-like, otherwise copy container
+        # Isolate the patched branch without mutating the shared underlying model's forward().
+        is_wrapper = hasattr(model, "model")
         patched_model = model.clone() if hasattr(model, "clone") else copy.copy(model)
         target = getattr(patched_model, "model", patched_model)
-        if hasattr(target, "forward"):
+
+        if _is_rdflow_compatible(target):
             try:
                 sparse_fwd, state = make_auto_sparse_forward(
                     target,
@@ -187,7 +231,11 @@ class MaskPoolPatch:
                     predictor_thresh=cfg.predictor_thresh,
                     min_savings=cfg.min_savings,
                 )
-                target.forward = sparse_fwd
+                proxy = _MaskPoolModelProxy(target, sparse_fwd)
+                if is_wrapper:
+                    patched_model.model = proxy
+                else:
+                    patched_model = proxy
             except ModuleNotFoundError as exc:
                 state = {
                     "mask_source": "bw_mask" if manual_mask is not None else ("predicted_bw" if predictor else "auto"),
@@ -202,7 +250,7 @@ class MaskPoolPatch:
                 "mask16": pre_mask16,
                 "total_tokens": 256,
                 "first_sparse_step": None,
-                "fallback_reason": "unsupported_model_wrapper",
+                "fallback_reason": "unsupported_model_type",
             }
 
         state["bw_model"] = bw_model
@@ -354,21 +402,25 @@ class MaskPoolPredictMask:
 
 
 class MaskPoolRemoteGenerate:
-    """Generate via a local, BC-250 LAN, or Google Colab sd-server endpoint and inspect the B/W mask."""
+    """Generate via a local, BC-250 LAN, or Google Colab sd-server endpoint.
+
+    Only exposes controls that are sent to sd-server. Any B/W mask extracted from
+    the returned RGB image is explicitly labeled as a preview estimate unless the
+    server returns MaskPool telemetry.
+    """
 
     CATEGORY = "MaskPool-Diff"
     FUNCTION = "generate"
     RETURN_TYPES = ("IMAGE", "MASK", "IMAGE", "STRING")
-    RETURN_NAMES = ("image", "used_mask", "mask_preview", "stats")
+    RETURN_NAMES = ("image", "preview_mask_estimate", "mask_preview", "stats")
     OUTPUT_NODE = True
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
-        bw_choices = discover_bw_models()
         return {
             "required": {
                 "server_preset": (["local", "bc250", "colab_custom"], {"default": "bc250"}),
-                "server_url": ("STRING", {"default": "http://bc250:1234", "multiline": False}),
+                "server_url": ("STRING", {"default": "", "multiline": False}),
                 "backend_api": (["sd_server_txt2img", "sd_server_openai"], {"default": "sd_server_txt2img"}),
                 "prompt": ("STRING", {"default": "pixel art sprite, a golden sword, game asset, solid white background", "multiline": True}),
                 "width": ("INT", {"default": 512, "min": 64, "max": 2048, "step": 64}),
@@ -376,21 +428,19 @@ class MaskPoolRemoteGenerate:
                 "steps": ("INT", {"default": 4, "min": 1, "max": 100}),
                 "cfg_scale": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 20.0, "step": 0.5}),
                 "seed": ("INT", {"default": 42, "min": -1, "max": 2**31 - 1}),
-                "bw_model": (bw_choices, {"default": "none"}),
                 "show_mask": ("BOOLEAN", {"default": True}),
                 "preview_mode": (["bw_mask", "overlay", "side_by_side"], {"default": "side_by_side"}),
                 "timeout_sec": ("INT", {"default": 180, "min": 5, "max": 1200}),
             },
             "optional": {
                 "api_key": ("STRING", {"default": "", "multiline": False}),
-                "manual_mask": ("MASK",),
             },
         }
 
     def generate(
         self,
         server_preset: str = "bc250",
-        server_url: str = "http://bc250:1234",
+        server_url: str = "",
         backend_api: str = "sd_server_txt2img",
         prompt: str = "",
         width: int = 512,
@@ -398,12 +448,10 @@ class MaskPoolRemoteGenerate:
         steps: int = 4,
         cfg_scale: float = 1.0,
         seed: int = 42,
-        bw_model: str = "none",
         show_mask: bool = True,
         preview_mode: str = "side_by_side",
         timeout_sec: int = 180,
         api_key: str = "",
-        manual_mask: torch.Tensor | None = None,
     ) -> dict[str, Any] | tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]:
         base_url = _validate_server_url(server_preset, server_url)
         headers = {"Content-Type": "application/json"}
@@ -412,7 +460,14 @@ class MaskPoolRemoteGenerate:
 
         if backend_api == "sd_server_openai":
             endpoint = f"{base_url}/v1/images/generations"
-            extra = json.dumps({"sample_steps": int(steps), "cfg_scale": float(cfg_scale), "seed": int(seed)})
+            extra_obj = {
+                "seed": int(seed),
+                "sample_params": {
+                    "sample_steps": int(steps),
+                    "guidance": {"txt_cfg": float(cfg_scale)},
+                },
+            }
+            extra = json.dumps(extra_obj, separators=(",", ":"))
             payload = {
                 "prompt": f"{prompt} <sd_cpp_extra_args>{extra}</sd_cpp_extra_args>",
                 "size": f"{int(width)}x{int(height)}",
@@ -447,35 +502,34 @@ class MaskPoolRemoteGenerate:
         pil_img = Image.open(io.BytesIO(base64.b64decode(img_b64))).convert("RGB")
         img_tensor = pil_to_comfy_image(pil_img)
 
-        if manual_mask is not None:
-            mask16 = load_bw_mask16(manual_mask, thresh=0.5, dilation=0)
-            used_mask = mask16_to_comfy_mask(mask16, height=pil_img.height, width=pil_img.width)
-            source = "manual_mask"
-        else:
-            used_mask, mask16 = extract_bw_mask_from_rgb(pil_img)
-            source = "extracted_bw"
-
-        active_tok = int(mask16.sum().item())
-        dropped_tok = 256 - active_tok
-        state = {
-            "total_tokens": 256,
-            "mask_source": source,
-            "first_sparse_step": 1 if dropped_tok > 1 else None,
-            "keep_idx": list(range(active_tok)),
-            "drop_idx": list(range(dropped_tok)),
-            "fallback_reason": None if dropped_tok > 1 else "full_mask",
-        }
+        preview_mask_hw, preview_mask16 = extract_bw_mask_from_rgb(pil_img)
+        fg_pct = 100.0 * float(preview_mask_hw.mean().item())
         host_label = f"{server_preset}({urllib.parse.urlparse(base_url).netloc})"
-        stats = format_stats(state, bw_model=bw_model, server_label=host_label)
+
+        telemetry = body.get("maskpool") if isinstance(body, dict) else None
+        if isinstance(telemetry, dict) and "active_tokens" in telemetry and "total_tokens" in telemetry:
+            stats = (
+                f"server={host_label} | api={backend_api} | "
+                f"active={telemetry['active_tokens']}/{telemetry['total_tokens']} | "
+                f"first_sparse_step={telemetry.get('first_sparse_step')} | "
+                f"savings={telemetry.get('savings_pct', 0.0)}% | "
+                f"preview_fg_estimate={fg_pct:.1f}%"
+            )
+        else:
+            stats = (
+                f"server={host_label} | api={backend_api} | "
+                f"server_telemetry=unavailable (measured savings/sparse step not reported by server) | "
+                f"preview_fg_estimate={fg_pct:.1f}%"
+            )
 
         preview_tensor, preview_pil = render_mask_preview(
-            mask16,
+            preview_mask16,
             image=img_tensor,
             mode=preview_mode,
             show_grid=True,
             size=max(256, min(pil_img.width, pil_img.height)),
         )
-        res = (img_tensor, used_mask, preview_tensor, stats)
+        res = (img_tensor, preview_mask_hw, preview_tensor, stats)
 
         if show_mask:
             return {

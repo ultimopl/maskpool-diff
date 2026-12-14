@@ -1,11 +1,13 @@
-"""Offline unit tests for comfyui_maskpool custom nodes (no live ComfyUI server required)."""
+"""Offline unit & regression tests for comfyui_maskpool custom nodes."""
 
 from __future__ import annotations
 
 import base64
 import io
 import json
+import sys
 import threading
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +28,91 @@ from comfyui_maskpool.preview import discover_bw_models
 from silhouette_net import train_predictor
 
 
+def _install_stub_rdflow(monkeypatch):
+    """Install lightweight stub rdflow modules matching tests/test_sparse.py."""
+    rdflow_pkg = types.ModuleType("rdflow")
+    layers_mod = types.ModuleType("rdflow.layers")
+    model_mod = types.ModuleType("rdflow.model")
+    model_mod.CHANNELS = 4  # type: ignore[attr-defined]
+    layers_mod.grid_xy = lambda sz, dev: torch.cartesian_prod(torch.arange(sz), torch.arange(sz)).float().to(dev)  # type: ignore[attr-defined]
+    layers_mod.merge = lambda x, n: x[:, :256]  # type: ignore[attr-defined]
+    layers_mod.split = lambda x, n: x  # type: ignore[attr-defined]
+    layers_mod.rope_tables = lambda xy, dim, theta: (torch.ones(xy.shape[0], dim // 2), torch.zeros(xy.shape[0], dim // 2))  # type: ignore[attr-defined]
+    layers_mod.timestep_embed = lambda t, dim: torch.zeros(t.shape[0], 4)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "rdflow", rdflow_pkg)
+    monkeypatch.setitem(sys.modules, "rdflow.layers", layers_mod)
+    monkeypatch.setitem(sys.modules, "rdflow.model", model_mod)
+
+
+def _make_stub_rdflow_model():
+    """Minimal RD-Flow-compatible model that records dense vs sparse calls."""
+    seen_lens: list[int] = []
+    dense_calls = [0]
+
+    def core_block(h, mod, attend):
+        def attention(x, xy, sin, mask):
+            seen_lens.append(int(x.size(1)))
+            return x
+        return attend(attention, h)
+
+    identity = lambda h, *args: h
+    cfg = SimpleNamespace(
+        attrs=False, bg_mode=False, self_cond=False, text_adapter=False,
+        palette_tokens=False, n_registers=1, head_dim=4, rope_theta=10000, dc=4,
+    )
+
+    class _StubRDFlow:
+        def __init__(self):
+            self.cfg = cfg
+            self.n0 = 64
+            self.n1 = 32
+            self.nc = 16
+            self.null_text = torch.zeros(1, 4)
+            self.registers = torch.zeros(1, 4)
+            self.modality = torch.zeros(3, 4)
+            self.t_mlp = identity
+            self.style = lambda _: 0
+            self.source = lambda _: 0
+            self.text_pool = torch.nn.Linear(4, 4)
+            self.text_proj = torch.nn.Linear(4, 4)
+            self.inp = lambda x: torch.zeros(x.shape[0], 256, 4)
+            self.down0 = identity
+            self.down1 = identity
+            self.merge0 = identity
+            self.merge1 = identity
+            self.core_ada = lambda _: torch.zeros(1, 24)
+            self.core = [core_block]
+            self.split1 = identity
+            self.split0 = identity
+            self.skip1 = lambda x: x[..., :4]
+            self.skip0 = lambda x: x[..., :4]
+            self.up1 = identity
+            self.up0 = identity
+            self.out_norm = identity
+            self.x_head = lambda x: x.repeat_interleave(16, 1)
+
+        def forward(self, x_t, t, style, source, text, text_mask, pal=None, attrs=None, sc=None, bg=None):
+            dense_calls[0] += 1
+            return torch.full_like(x_t, 7.0), torch.zeros(x_t.shape[0], 256, 4)
+
+    return _StubRDFlow(), seen_lens, dense_calls
+
+
+def _sample_inputs(t_val: float, fg_box: tuple[int, int, int, int] = (16, 32, 16, 32)):
+    sc = torch.full((1, 64, 64, 4), -1.0)
+    y0, y1, x0, x1 = fg_box
+    sc[:, y0:y1, x0:x1, 3] = 1.0
+    return dict(
+        x_t=torch.zeros(1, 64, 64, 4),
+        t=torch.tensor([t_val]),
+        style=torch.zeros(1, dtype=torch.long),
+        source=torch.zeros(1, dtype=torch.long),
+        text=torch.ones(1, 1, 4),
+        text_mask=torch.ones(1, 1, dtype=torch.bool),
+        sc=sc,
+    )
+
+
 def test_node_mappings_and_default_bw_model_is_none():
     assert set(NODE_CLASS_MAPPINGS.keys()) == {
         "MaskPoolPatch",
@@ -35,11 +122,17 @@ def test_node_mappings_and_default_bw_model_is_none():
     }
     assert set(NODE_DISPLAY_NAME_MAPPINGS.keys()) == set(NODE_CLASS_MAPPINGS.keys())
 
-    for cls in (MaskPoolPatch, MaskPoolPredictMask, MaskPoolRemoteGenerate):
-        spec = cls.INPUT_TYPES()["required"]["bw_model"]
-        choices, opts = spec
+    for cls in (MaskPoolPatch, MaskPoolPredictMask):
+        choices, opts = cls.INPUT_TYPES()["required"]["bw_model"]
         assert choices[0] == "none"
         assert opts["default"] == "none"
+
+    # Remote node must NOT expose unused bw_model or manual_mask controls
+    remote_req = MaskPoolRemoteGenerate.INPUT_TYPES()["required"]
+    remote_opt = MaskPoolRemoteGenerate.INPUT_TYPES()["optional"]
+    assert "bw_model" not in remote_req and "bw_model" not in remote_opt
+    assert "manual_mask" not in remote_req and "manual_mask" not in remote_opt
+    assert remote_req["server_url"][1]["default"] == ""
 
 
 def test_discover_bw_models_lists_none_first_and_finds_checkpoints(tmp_path: Path):
@@ -53,68 +146,142 @@ def test_discover_bw_models_lists_none_first_and_finds_checkpoints(tmp_path: Pat
     assert str(ckpt_b) in found
 
 
-def test_maskpool_patch_show_mask_toggle_and_manual_mask(tmp_path: Path, monkeypatch):
+def test_maskpool_patch_isolates_shared_model_branches_and_rejects_unsupported(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("MASKPOOL_PREVIEW_DIR", str(tmp_path))
+    _install_stub_rdflow(monkeypatch)
 
-    class _DummyModel:
-        def __init__(self):
-            self.cfg = SimpleNamespace(
-                attrs=False, bg_mode=False, self_cond=False, text_adapter=False,
-                palette_tokens=False, n_registers=1, head_dim=4, rope_theta=10000, dc=4,
-            )
-            self.core = [lambda h, mod, attend: h]
+    inner, seen_lens, dense_calls = _make_stub_rdflow_model()
+    orig_forward_fn = inner.forward
 
-        def forward(self, *args, **kwargs):
-            return None
+    class _SharedWrapper:
+        def __init__(self, m):
+            self.model = m
 
+        def clone(self):
+            # ComfyUI ModelPatcher.clone() shares the underlying `self.model`
+            return _SharedWrapper(self.model)
+
+    branch_unpatched = _SharedWrapper(inner)
     manual = torch.zeros((1, 64, 64), dtype=torch.float32)
-    manual[:, 16:48, 16:48] = 1.0
+    manual[:, 16:32, 16:32] = 1.0
 
     node = MaskPoolPatch()
-    # show_mask=False returns plain tuple (no UI preview payload)
-    out_plain = node.apply(_DummyModel(), bw_model="none", show_mask=False, manual_mask=manual)
-    assert isinstance(out_plain, tuple)
-    patched, state, pre_img = out_plain
-    assert state["bw_model"] == "none"
-    assert state["mask16"] is not None
-    assert pre_img.shape == (1, 256, 256, 3)
+    branch_patched, state, _ = node.apply(
+        branch_unpatched, bw_model="none", steps=4, warmup_steps=4, tail_steps=1,
+        dilation=1, show_mask=False, manual_mask=manual,
+    )
 
-    # show_mask=True returns dict with UI preview images
-    out_ui = node.apply(_DummyModel(), bw_model="none", show_mask=True, manual_mask=manual)
-    assert isinstance(out_ui, dict)
-    assert "ui" in out_ui and len(out_ui["ui"]["images"]) == 1
-    assert (tmp_path / out_ui["ui"]["images"][0]["filename"]).is_file()
+    # Underlying shared model's forward() MUST remain completely untouched
+    assert branch_unpatched.model is inner
+    assert branch_unpatched.model.forward == orig_forward_fn
+
+    # Order 1: run patched branch, then unpatched branch
+    inp = _sample_inputs(0.1)
+    branch_patched.model.forward(**inp)
+    assert len(seen_lens) == 1  # ran sparse
+    assert dense_calls[0] == 0
+
+    out_dense, _ = branch_unpatched.model.forward(**inp)
+    assert dense_calls[0] == 1
+    assert float(out_dense.mean()) == 7.0
+
+    # Order 2: run unpatched branch, then patched branch
+    branch_unpatched.model.forward(**inp)
+    assert dense_calls[0] == 2
+    branch_patched.model.forward(**_sample_inputs(0.3))
+    assert len(seen_lens) == 2
+
+    # Unsupported model type reports explicit fallback without mutating
+    class _UnsupportedModel:
+        def forward(self, x):
+            return x
+
+    unsupported = _UnsupportedModel()
+    _, st_unsup, _ = node.apply(unsupported, bw_model="none", show_mask=False)
+    assert st_unsup["fallback_reason"] == "unsupported_model_type"
 
 
-def test_maskpool_predict_mask_none_and_trained_ckpt(tmp_path: Path, monkeypatch):
+def test_consecutive_runs_reset_state_and_support_multistage_evals(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("MASKPOOL_PREVIEW_DIR", str(tmp_path))
-    cond = [[torch.tensor([[[1.0, -1.0, 0.5, 0.25]]]), {}]]
+    _install_stub_rdflow(monkeypatch)
 
-    node = MaskPoolPredictMask()
-    # bw_model='none' -> full dense mask without loading any weights
-    res_none = node.predict(cond, bw_model="none", width=128, height=128, show_mask=False)
-    assert isinstance(res_none, tuple)
-    m_none, prev_none, stats_none = res_none
-    assert m_none.shape == (1, 128, 128)
-    assert float(m_none.min()) == 1.0
-    assert "bw_model=none" in stats_none
+    inner, seen_lens, _ = _make_stub_rdflow_model()
+    node = MaskPoolPatch()
+    patched, state, _ = node.apply(
+        inner, bw_model="none", steps=4, warmup_steps=1, tail_steps=1,
+        dilation=0, thresh=0.0, min_savings=0.1, show_mask=False,
+    )
 
-    # Train tiny predictor and verify provenance + sparse mask output
+    # Run 1 (seed A): 4 steps with foreground in top-left [16:32, 16:32] (4x4 = 16 tokens)
+    for tv in (0.05, 0.35, 0.65, 0.95):
+        patched.forward(**_sample_inputs(tv, fg_box=(16, 32, 16, 32)))
+    assert state["step"] == 4
+    assert state["first_sparse_step"] == 2
+    mask_run1 = state["mask16"].clone()
+
+    # Run 2 (seed B) on SAME cached patched node: foreground in bottom-right [32:56, 32:56] (6x6 = 36 tokens)
+    for tv in (0.05, 0.35, 0.65, 0.95):
+        patched.forward(**_sample_inputs(tv, fg_box=(32, 56, 32, 56)))
+    assert state["step"] == 4  # reset cleanly, NOT 8!
+    assert state["first_sparse_step"] == 2
+    mask_run2 = state["mask16"].clone()
+    assert not torch.equal(mask_run1, mask_run2)
+
+    # Compare Run 2 against a fresh patch instance
+    inner_fresh, _, _ = _make_stub_rdflow_model()
+    patched_fresh, state_fresh, _ = node.apply(
+        inner_fresh, bw_model="none", steps=4, warmup_steps=1, tail_steps=1,
+        dilation=0, thresh=0.0, min_savings=0.1, show_mask=False,
+    )
+    for tv in (0.05, 0.35, 0.65, 0.95):
+        patched_fresh.forward(**_sample_inputs(tv, fg_box=(32, 56, 32, 56)))
+    assert torch.equal(mask_run2, state_fresh["mask16"])
+
+    # Inspector reads Run 2's completed mask
+    inspector = MaskPoolInspectMask()
+    _, used_mask, stats = inspector.inspect(state, torch.zeros((1, 64, 64, 3)), show_mask=False)
+    assert abs(float(used_mask.mean()) - (36.0 / 256.0)) < 1e-4
+    assert "fallback=none" in stats
+
+    # Multistage sampler: 2 evals per step at identical non-zero t
+    for tv in (0.05, 0.05, 0.35, 0.35, 0.65, 0.65, 0.95, 0.95):
+        patched.forward(**_sample_inputs(tv, fg_box=(16, 32, 16, 32)))
+    assert state["step"] == 4
+    assert state["evals"] == 8
+    assert state["sparse_steps"] == 4  # steps 2 and 3, 2 evals each
+
+
+def test_predict_to_patch_applies_dilation_once(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MASKPOOL_PREVIEW_DIR", str(tmp_path))
     torch.manual_seed(0)
     emb = torch.tensor([[1.0, -1.0, 0.5, 0.25]])
     target = torch.zeros(1, 16, 16)
-    target[0, 4:8, 4:8] = 1.0
-    pred = train_predictor(emb, target, hidden_dim=32, epochs=120, lr=1e-2)
-    ckpt = tmp_path / "sil_test.pt"
+    target[0, 6:10, 6:10] = 1.0  # centered 4x4 block
+    pred = train_predictor(emb, target, hidden_dim=32, epochs=150, lr=1e-2)
+    ckpt = tmp_path / "sil_4x4.pt"
     pred.save(ckpt, metadata={"rights": ["apache-2.0"]})
 
-    res_ckpt = node.predict(cond, bw_model=str(ckpt), thresh=0.5, dilation=0, width=128, height=128, show_mask=True)
-    assert isinstance(res_ckpt, dict)
-    m_pred, prev_pred, stats_pred = res_ckpt["result"]
-    assert m_pred.shape == (1, 128, 128)
-    assert 0.0 < float(m_pred.mean()) < 0.5
-    assert "sil_test.pt" in stats_pred
+    cond = [[emb.unsqueeze(1), {}]]
+    pred_node = MaskPoolPredictMask()
+    pred_mask, _, stats_pred = pred_node.predict(
+        cond, bw_model=str(ckpt), thresh=0.5, dilation=1, width=64, height=64, show_mask=False
+    )
+    assert "sil_4x4.pt" in stats_pred
     assert "apache-2.0" in stats_pred
+
+    # Wiring pred_mask -> MaskPoolPatch with default dilate_manual_mask=False keeps 6x6 (36 cells), NOT 8x8 (64)
+    patch_node = MaskPoolPatch()
+    inner, _, _ = _make_stub_rdflow_model()
+    _, st_once, _ = patch_node.apply(
+        inner, bw_model="none", dilation=1, manual_mask=pred_mask, show_mask=False
+    )
+    assert int(st_once["mask16"].sum().item()) == 36  # 6x6 = single dilation pass
+
+    # Explicit dilate_manual_mask=True expands once more to 8x8 (64 cells)
+    _, st_twice, _ = patch_node.apply(
+        inner, bw_model="none", dilation=1, manual_mask=pred_mask, dilate_manual_mask=True, show_mask=False
+    )
+    assert int(st_twice["mask16"].sum().item()) == 64  # 8x8 = two passes
 
 
 def test_maskpool_inspect_mask_modes_and_dense_fallback(tmp_path: Path, monkeypatch):
@@ -122,7 +289,6 @@ def test_maskpool_inspect_mask_modes_and_dense_fallback(tmp_path: Path, monkeypa
     img = torch.ones((1, 128, 128, 3), dtype=torch.float32) * 0.5
 
     node = MaskPoolInspectMask()
-    # Sparse auto state
     m16 = torch.zeros((16, 16), dtype=torch.bool)
     m16[4:12, 4:12] = True
     state_sparse = {
@@ -145,7 +311,6 @@ def test_maskpool_inspect_mask_modes_and_dense_fallback(tmp_path: Path, monkeypa
         if mode == "side_by_side":
             assert prev.shape[2] > prev.shape[1]
 
-    # Dense fallback state -> all-ones mask and fallback reason in stats
     state_fb = {
         "total_tokens": 256,
         "mask_source": "auto",
@@ -153,14 +318,17 @@ def test_maskpool_inspect_mask_modes_and_dense_fallback(tmp_path: Path, monkeypa
         "fallback_reason": "low_savings",
         "bw_model": "none",
     }
-    prev_fb, used_fb, stats_fb = node.inspect(state_fb, img, show_mask=False)
+    _, used_fb, stats_fb = node.inspect(state_fb, img, show_mask=False)
     assert float(used_fb.min()) == 1.0
     assert "fallback=low_savings" in stats_fb
 
 
 def test_remote_generate_url_validation():
+    # Preset 'local' MUST resolve to loopback even if a stale server_url is present
     assert _validate_server_url("local", "") == "http://127.0.0.1:1234"
+    assert _validate_server_url("local", "http://bc250:1234") == "http://127.0.0.1:1234"
     assert _validate_server_url("bc250", "") == "http://bc250:1234"
+    assert _validate_server_url("bc250", "https://other.example") == "http://bc250:1234"
     assert _validate_server_url("colab_custom", "https://demo.trycloudflare.com/") == "https://demo.trycloudflare.com"
     with pytest.raises(ValueError, match="server_url is required"):
         _validate_server_url("colab_custom", "")
@@ -168,10 +336,9 @@ def test_remote_generate_url_validation():
         _validate_server_url("colab_custom", "file:///etc/passwd")
 
 
-def test_remote_generate_mock_sd_server_roundtrip(tmp_path: Path, monkeypatch):
+def test_remote_generate_dense_server_claims_no_measured_savings_and_supports_both_apis(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("MASKPOOL_PREVIEW_DIR", str(tmp_path))
 
-    # Create a 64x64 solid-white sprite with a centered red square
     sprite = Image.new("RGB", (64, 64), (255, 255, 255))
     for y in range(16, 48):
         for x in range(16, 48):
@@ -180,15 +347,21 @@ def test_remote_generate_mock_sd_server_roundtrip(tmp_path: Path, monkeypatch):
     sprite.save(buf, format="PNG")
     sprite_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
-    received: dict[str, object] = {}
+    received: list[dict[str, object]] = []
 
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
-            received["path"] = self.path
-            received["auth"] = self.headers.get("Authorization")
-            received["body"] = json.loads(self.rfile.read(length).decode("utf-8"))
-            resp = json.dumps({"images": [sprite_b64]}).encode("utf-8")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received.append({
+                "path": self.path,
+                "auth": self.headers.get("Authorization"),
+                "body": body,
+            })
+            if self.path == "/v1/images/generations":
+                resp = json.dumps({"data": [{"b64_json": sprite_b64}]}).encode("utf-8")
+            else:
+                resp = json.dumps({"images": [sprite_b64]}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(resp)))
@@ -204,32 +377,62 @@ def test_remote_generate_mock_sd_server_roundtrip(tmp_path: Path, monkeypatch):
     t.start()
     try:
         node = MaskPoolRemoteGenerate()
-        out = node.generate(
+
+        # 1. sdapi/v1/txt2img against a dense server (no maskpool telemetry returned)
+        out_sdapi = node.generate(
             server_preset="colab_custom",
             server_url=f"http://127.0.0.1:{port}",
             backend_api="sd_server_txt2img",
             prompt="pixel art red square",
             width=64,
             height=64,
-            steps=4,
-            cfg_scale=1.0,
-            seed=42,
-            bw_model="none",
+            steps=6,
+            cfg_scale=2.5,
+            seed=77,
             show_mask=True,
             preview_mode="side_by_side",
             api_key="super-secret-token",
         )
-        assert isinstance(out, dict)
-        img_t, used_mask, preview_t, stats = out["result"]
-        assert received["path"] == "/sdapi/v1/txt2img"
-        assert received["auth"] == "Bearer super-secret-token"
+        assert isinstance(out_sdapi, dict)
+        img_t, preview_mask, _, stats = out_sdapi["result"]
+        assert received[0]["path"] == "/sdapi/v1/txt2img"
+        assert received[0]["auth"] == "Bearer super-secret-token"
+        assert received[0]["body"]["steps"] == 6
+        assert received[0]["body"]["cfg_scale"] == 2.5
+        assert received[0]["body"]["seed"] == 77
         assert img_t.shape == (1, 64, 64, 3)
-        assert used_mask.shape == (1, 64, 64)
-        assert abs(float(used_mask.mean()) - 0.25) < 0.02
-        assert "colab_custom" in stats
-        assert "bw_model=none" in stats
-        # Never leak api_key into stats
+        assert abs(float(preview_mask.mean()) - 0.25) < 0.02
+        # Must NOT claim measured savings or first_sparse_step when server returns no telemetry
+        assert "server_telemetry=unavailable" in stats
+        assert "first_sparse_step=" not in stats
         assert "super-secret-token" not in stats
+
+        # 2. OpenAI /v1/images/generations with pinned sd-server@7e14e72 nested sd_cpp_extra_args
+        out_oai = node.generate(
+            server_preset="colab_custom",
+            server_url=f"http://127.0.0.1:{port}",
+            backend_api="sd_server_openai",
+            prompt="pixel art red square",
+            width=64,
+            height=64,
+            steps=6,
+            cfg_scale=2.5,
+            seed=77,
+            show_mask=False,
+        )
+        assert isinstance(out_oai, tuple)
+        assert received[1]["path"] == "/v1/images/generations"
+        oai_prompt = str(received[1]["body"]["prompt"])
+        assert "<sd_cpp_extra_args>" in oai_prompt
+        extra_str = oai_prompt.split("<sd_cpp_extra_args>")[1].split("</sd_cpp_extra_args>")[0]
+        extra_json = json.loads(extra_str)
+        assert extra_json == {
+            "seed": 77,
+            "sample_params": {
+                "sample_steps": 6,
+                "guidance": {"txt_cfg": 2.5},
+            },
+        }
     finally:
         server.shutdown()
         server.server_close()
