@@ -242,6 +242,14 @@ Includes sliders for **Mask Start Layer (`0–15`)**, **Mask End Layer (`1–16`
 ```
 Open `http://<host>:8199/` in your browser.
 
+### Interactive ComfyUI Custom Nodes (`comfyui_maskpool/`)
+Install by symlinking `comfyui_maskpool/` into your ComfyUI `custom_nodes/` folder (or load [examples/comfyui_maskpool_workflow.json](examples/comfyui_maskpool_workflow.json)):
+
+- **`Apply MaskPool-Diff` (`MaskPoolPatch`)**: patches a local model with `bw_model` defaulting to **`none`** (zero-training Auto-Silhouette; optional `MicroSilhouettePredictor` `.pt` checkpoints discovered from `models/maskpool/` or `checkpoints/`), optional `manual_mask` (ComfyUI MaskEditor), and a `show_mask` inline preview toggle.
+- **`Inspect MaskPool Mask` (`MaskPoolInspectMask`)**: optional post-sample node displaying the exact B/W mask used or generated (`bw_mask`, `overlay`, or `side_by_side`), plus a ComfyUI `MASK` output and token-savings `stats`.
+- **`Predict B/W Silhouette` (`MaskPoolPredictMask`)**: `<1 ms` pre-sampling silhouette predictor for previewing or hand-editing a B/W mask before running the sampler.
+- **`MaskPool Remote Generate (BC250 / Colab)` (`MaskPoolRemoteGenerate`)**: choose `server_preset` (`local`, `bc250`, or `colab_custom` with any `http://`/`https://` `sd-server` URL and optional `api_key`) so users without a local GPU can run against a LAN box or Google Colab tunnel.
+
 ### CLI Benchmark (`experiments/rdflow_sparse_bench.py`)
 
 ```bash
