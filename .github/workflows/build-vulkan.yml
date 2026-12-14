@@ -37,8 +37,8 @@ jobs:
           cd sd-cpp
           git checkout 7e14e72
           git submodule update --init --recursive
-          git apply -p0 "$GITHUB_WORKSPACE/patches/sd-cpp-rdflow-maskpool.patch"
-          git apply -p0 "$GITHUB_WORKSPACE/patches/sd-cpp-qwen-image-maskpool.patch"
+          git apply "$GITHUB_WORKSPACE/patches/sd-cpp-rdflow-maskpool.patch"
+          git apply "$GITHUB_WORKSPACE/patches/sd-cpp-qwen-image-maskpool.patch"
 
       - name: Configure and build sd-cli & sd-server (Vulkan, portable x86_64)
         run: |

@@ -1,6 +1,8 @@
---- src/model/diffusion/qwen_image.hpp.pre-maskpool	2026-12-13 19:17:35.061546832 -0300
-+++ src/model/diffusion/qwen_image.hpp	2026-12-13 19:33:13.778459551 -0300
-@@ -499,7 +499,14 @@
+diff --git a/src/model/diffusion/qwen_image.hpp b/src/model/diffusion/qwen_image.hpp
+index 95c0da8..019d877 100644
+--- a/src/model/diffusion/qwen_image.hpp
++++ b/src/model/diffusion/qwen_image.hpp
+@@ -499,7 +499,14 @@ namespace Qwen {
                               ggml_tensor* context,
                               ggml_tensor* pe,
                               std::vector<ggml_tensor*> ref_latents = {},
@@ -16,7 +18,7 @@
              // Forward pass of DiT.
              // x: [N, C, H, W] or [N*C, T, H, W]
              // timestep: [N,]
-@@ -528,10 +535,28 @@
+@@ -528,10 +535,28 @@ namespace Qwen {
                  return DiT::patchify_3d(ctx, input, 1, config.patch_size, config.patch_size, N);
              };
  
@@ -49,7 +51,7 @@
                  for (ggml_tensor* ref : ref_latents) {
                      ref = patchify_input(ref);
                      img = ggml_concat(ctx->ggml_ctx, img, ref, 1);
-@@ -540,7 +565,16 @@
+@@ -540,7 +565,16 @@ namespace Qwen {
  
              auto out = forward_orig(ctx, img, timestep, addition_t_cond, context, pe, modulate_index);  // [N, h_len*w_len, ph*pw*C]
  
@@ -67,7 +69,7 @@
                  out = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, out, 0, 2, 1, 3));  // [num_tokens, N, C * patch_size * patch_size]
                  out = ggml_view_3d(ctx->ggml_ctx, out, out->ne[0], out->ne[1], img_tokens, out->nb[1], out->nb[2], 0);
                  out = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, out, 0, 2, 1, 3));  // [N, h*w, C * patch_size * patch_size]
-@@ -570,6 +604,8 @@
+@@ -570,6 +604,8 @@ namespace Qwen {
          QwenImageModel qwen_image;
          std::vector<float> modulate_index_vec;
          std::vector<int32_t> additional_t_cond_vec;
@@ -76,7 +78,7 @@
          SDVersion version;
  
          QwenImageRunner(ggml_backend_t backend,
-@@ -642,7 +678,7 @@
+@@ -642,7 +678,7 @@ namespace Qwen {
              pe_key.add_shape(x).add_shape(context).add(config.theta).add(config.axes_dim).add(config.axes_dim_sum);
              pe_key.add(circular_x_enabled).add(circular_y_enabled).add(time_len).add(batch_size).add(config.patch_size);
              pe_key.add_shapes(ref_latents).add(ref_index_mode);
@@ -85,16 +87,13 @@
                  auto pe_vec = finish_rope_pe(Rope::gen_qwen_image_pe(time_len,
                                                                       static_cast<int>(x->ne[1]),
                                                                       static_cast<int>(x->ne[0]),
-@@ -655,27 +691,174 @@
+@@ -655,27 +691,174 @@ namespace Qwen {
                                                                       config.axes_dim));
                  int pos_len = static_cast<int>(pe_vec.size() / config.axes_dim_sum / 2);
                  return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, pos_len}, std::move(pe_vec));
 -            }));
 +            });
- 
--            ggml_tensor* modulate_index = nullptr;
--            if (config.zero_cond_t) {
--                modulate_index_vec.clear();
++
 +            // MaskPool-Diff: known-background token pooling for Qwen-Image-Edit (env-controlled)
 +            const bool mp_enabled = []() {
 +                const char* e = getenv("QWEN_MASKPOOL");
@@ -171,10 +170,7 @@
 +                                    }
 +                    mask = std::move(next);
 +                }
- 
--                int64_t h_len          = ((x->ne[1] + (config.patch_size / 2)) / config.patch_size);
--                int64_t w_len          = ((x->ne[0] + (config.patch_size / 2)) / config.patch_size);
--                int64_t num_img_tokens = h_len * w_len;
++
 +                std::vector<int32_t> keep_idx, drop_idx;
 +                keep_idx.reserve((size_t)ntok);
 +                drop_idx.reserve((size_t)ntok);
@@ -184,12 +180,7 @@
 +                    else
 +                        drop_idx.push_back((int32_t)idx);
 +                }
- 
--                modulate_index_vec.insert(modulate_index_vec.end(), num_img_tokens, 0.f);
--                int64_t num_ref_img_tokens = 0;
--                for (ggml_tensor* ref : ref_latents) {
--                    int64_t h_len = ((ref->ne[1] + (config.patch_size / 2)) / config.patch_size);
--                    int64_t w_len = ((ref->ne[0] + (config.patch_size / 2)) / config.patch_size);
++
 +                if (keep_idx.size() >= 16 && drop_idx.size() >= 16) {
 +                    const int64_t K     = (int64_t)keep_idx.size();
 +                    const int64_t D     = (int64_t)drop_idx.size();
@@ -212,8 +203,7 @@
 +                        mp_drop_mask_[idx] = mask[(size_t)idx] ? 0.0f : 1.0f;
 +                    }
 +                    sparse_inv_sigma = 1.0f / std::max(cur_t / 1000.0f, 1e-4f);
- 
--                    num_ref_img_tokens += h_len * w_len;
++
 +                    const int64_t pe_stride = 2 * config.axes_dim_sum;
 +                    const int64_t sp_pos    = n_txt + 2 * sp_n_img;
 +                    mp_pe_                  = sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, sp_pos});
@@ -241,15 +231,15 @@
 +                    use_sparse       = true;
 +                    LOG_INFO("[MaskPool-Diff Qwen] t=%.1f active=%lld + 1 / %lld tokens per image (%.1f%% kept)",
 +                             cur_t, (long long)K, (long long)ntok, 100.0 * (double)(K + 1) / (double)ntok);
-                 }
++                }
 +            }
 +            if (!use_sparse) {
 +                pe = make_input(full_pe);
 +            }
-+
-+            ggml_tensor* modulate_index = nullptr;
-+            if (config.zero_cond_t) {
-+                modulate_index_vec.clear();
+ 
+             ggml_tensor* modulate_index = nullptr;
+             if (config.zero_cond_t) {
+                 modulate_index_vec.clear();
 +                if (use_sparse) {
 +                    modulate_index_vec.insert(modulate_index_vec.end(), sp_n_img, 0.f);
 +                    modulate_index_vec.insert(modulate_index_vec.end(), sp_n_img, 1.f);
@@ -263,19 +253,32 @@
 +                    for (ggml_tensor* ref : ref_latents) {
 +                        int64_t h_len = ((ref->ne[1] + (config.patch_size / 2)) / config.patch_size);
 +                        int64_t w_len = ((ref->ne[0] + (config.patch_size / 2)) / config.patch_size);
- 
--                if (num_ref_img_tokens > 0) {
--                    modulate_index_vec.insert(modulate_index_vec.end(), num_ref_img_tokens, 1.f);
++
 +                        num_ref_img_tokens += h_len * w_len;
 +                    }
-+
+ 
+-                int64_t h_len          = ((x->ne[1] + (config.patch_size / 2)) / config.patch_size);
+-                int64_t w_len          = ((x->ne[0] + (config.patch_size / 2)) / config.patch_size);
+-                int64_t num_img_tokens = h_len * w_len;
+-
+-                modulate_index_vec.insert(modulate_index_vec.end(), num_img_tokens, 0.f);
+-                int64_t num_ref_img_tokens = 0;
+-                for (ggml_tensor* ref : ref_latents) {
+-                    int64_t h_len = ((ref->ne[1] + (config.patch_size / 2)) / config.patch_size);
+-                    int64_t w_len = ((ref->ne[0] + (config.patch_size / 2)) / config.patch_size);
+-
+-                    num_ref_img_tokens += h_len * w_len;
+-                }
+-
+-                if (num_ref_img_tokens > 0) {
+-                    modulate_index_vec.insert(modulate_index_vec.end(), num_ref_img_tokens, 1.f);
 +                    if (num_ref_img_tokens > 0) {
 +                        modulate_index_vec.insert(modulate_index_vec.end(), num_ref_img_tokens, 1.f);
 +                    }
                  }
  
                  modulate_index = ggml_new_tensor_1d(compute_ctx, GGML_TYPE_F32, modulate_index_vec.size());
-@@ -691,7 +874,14 @@
+@@ -691,7 +874,14 @@ namespace Qwen {
                                                    context,
                                                    pe,
                                                    ref_latents,
