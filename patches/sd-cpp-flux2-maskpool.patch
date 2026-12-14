@@ -1,5 +1,5 @@
 diff --git a/src/model/diffusion/flux.hpp b/src/model/diffusion/flux.hpp
-index 5b3f443..557c8c8 100644
+index 5b3f443..67f9c80 100644
 --- a/src/model/diffusion/flux.hpp
 +++ b/src/model/diffusion/flux.hpp
 @@ -1290,7 +1290,14 @@ namespace Flux {
@@ -104,15 +104,18 @@ index 5b3f443..557c8c8 100644
              }
          }
      };
-@@ -1423,6 +1469,16 @@ namespace Flux {
+@@ -1423,6 +1469,19 @@ namespace Flux {
          SDVersion version;
          bool use_mask = true;
  
 +        // MaskPool-Diff state for Flux.2 / Flux.2-klein (env-controlled)
-+        float mp_prev_sigma_    = -1.0f;
-+        int64_t mp_cached_w_    = 0;
-+        int64_t mp_cached_h_    = 0;
-+        bool mp_mask_ready_     = false;
++        float mp_prev_sigma_        = -1.0f;
++        float mp_mask_sigma_        = -1.0f;
++        int64_t mp_cached_w_        = 0;
++        int64_t mp_cached_h_        = 0;
++        uint64_t mp_cached_ctx_hash_ = 0;
++        bool mp_mask_ready_         = false;
++        bool mp_use_mask_this_call_ = false;
 +        std::vector<int32_t> mp_keep_idx_;
 +        std::vector<int32_t> mp_drop_idx_;
 +        sd::Tensor<float> mp_pe_, mp_bg_w_, mp_keep_mask_, mp_drop_mask_;
@@ -121,7 +124,7 @@ index 5b3f443..557c8c8 100644
          FluxRunner(ggml_backend_t backend,
                     const String2TensorStorage& tensor_storage_map      = {},
                     const std::string prefix                            = "",
-@@ -1572,7 +1628,7 @@ namespace Flux {
+@@ -1572,7 +1631,7 @@ namespace Flux {
              pe_key.add(version).add_shape(x).add_shape(context).add(config.patch_size).add(txt_arange_dims);
              pe_key.add_shapes(ref_latents).add(ref_index_mode).add(config.ref_index_scale).add(config.theta).add(config.axes_dim);
              pe_key.add(circular_x_enabled).add(circular_y_enabled);
@@ -130,7 +133,7 @@ index 5b3f443..557c8c8 100644
                  auto pe_vec     = finish_rope_pe(Rope::gen_flux_pe(static_cast<int>(x->ne[1]),
                                                                     static_cast<int>(x->ne[0]),
                                                                     config.patch_size,
-@@ -1587,7 +1643,49 @@ namespace Flux {
+@@ -1587,7 +1646,49 @@ namespace Flux {
                                                                     sd_version_is_longcat(version)));
                  int64_t pos_len = static_cast<int64_t>(pe_vec.size() / config.axes_dim_sum / 2);
                  return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, pos_len}, std::move(pe_vec));
@@ -149,7 +152,7 @@ index 5b3f443..557c8c8 100644
 +                cur_sigma /= 1000.0f;
 +            }
 +
-+            if (mp_mask_ready_ && sd_version_is_flux2(version) && ref_latents.empty() && c_concat == nullptr &&
++            if (mp_use_mask_this_call_ && mp_mask_ready_ && sd_version_is_flux2(version) && ref_latents.empty() && c_concat == nullptr &&
 +                x->ne[0] == mp_cached_w_ && x->ne[1] == mp_cached_h_ &&
 +                !mp_keep_idx_.empty() && !mp_drop_idx_.empty()) {
 +                const int64_t K         = (int64_t)mp_keep_idx_.size();
@@ -181,7 +184,7 @@ index 5b3f443..557c8c8 100644
  
              if (version == VERSION_CHROMA_RADIANCE) {
                  int patch_size     = config.patch_size;
-@@ -1620,7 +1718,14 @@ namespace Flux {
+@@ -1620,7 +1721,14 @@ namespace Flux {
                                              skip_layers,
                                              pulid_id,
                                              pulid_id_weight,
@@ -197,7 +200,7 @@ index 5b3f443..557c8c8 100644
  
              ggml_build_forward_expand(gf, out);
  
-@@ -1646,11 +1751,143 @@ namespace Flux {
+@@ -1646,11 +1754,180 @@ namespace Flux {
              // y: [N, adm_in_channels] or [1, adm_in_channels]
              // guidance: [N, ]
              // pulid_id: empty (no injection) or [N, num_id_tokens=32, kv_dim=2048]
@@ -209,9 +212,39 @@ index 5b3f443..557c8c8 100644
 +            if (cur_sigma > 1.5f) {
 +                cur_sigma /= 1000.0f;
 +            }
-+            if (!mp_enabled || cur_sigma >= mp_prev_sigma_ - 1e-4f ||
++            auto hash_context = [](const sd::Tensor<float>& t) -> uint64_t {
++                uint64_t h = 14695981039346656037ULL;
++                const int64_t n = t.numel();
++                if (n <= 0 || t.data() == nullptr) {
++                    return h;
++                }
++                const float* p = t.data();
++                const int64_t stride = std::max<int64_t>(1, n / 256);
++                for (int64_t i = 0; i < n; i += stride) {
++                    uint32_t bits = 0;
++                    std::memcpy(&bits, p + i, sizeof(bits));
++                    h ^= (uint64_t)bits;
++                    h *= 1099511628211ULL;
++                }
++                return h;
++            };
++            const uint64_t ctx_hash = mp_enabled ? hash_context(context) : 0;
++
++            // Invalidate mask on disable, resolution change, or sigma jump (new generation).
++            // Repeated equal sigma on later steps (CFG / multistage samplers) reuses the mask;
++            // calls at the starting sigma (cur_sigma >= mp_mask_sigma_) stay dense so CFG uncond
++            // on Step 1 and consecutive 1-step requests never reuse a stale mask.
++            if (!mp_enabled || cur_sigma > mp_prev_sigma_ + 1e-4f ||
 +                x.shape()[0] != mp_cached_w_ || x.shape()[1] != mp_cached_h_) {
-+                mp_mask_ready_ = false;
++                mp_mask_ready_      = false;
++                mp_mask_sigma_      = -1.0f;
++                mp_cached_ctx_hash_ = 0;
++            }
++            mp_use_mask_this_call_ = mp_enabled && mp_mask_ready_ && (cur_sigma < mp_mask_sigma_ - 1e-4f);
++            if (mp_use_mask_this_call_) {
++                LOG_DEBUG("[MaskPool-Diff Flux2] reuse mask sigma=%.3f active=%zu+1/%lld",
++                          cur_sigma, mp_keep_idx_.size(),
++                          (long long)(mp_keep_idx_.size() + mp_drop_idx_.size()));
 +            }
 +
              auto get_graph = [&]() -> ggml_cgraph* {
@@ -219,17 +252,20 @@ index 5b3f443..557c8c8 100644
              };
  
              auto result = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
++            if (result.empty() || result.numel() != x.numel()) {
++                return result;
++            }
 +
 +            if (mp_enabled && !mp_mask_ready_ && sd_version_is_flux2(version) &&
 +                ref_latents.empty() && c_concat.empty() &&
 +                (x.shape()[0] % config.patch_size == 0) && (x.shape()[1] % config.patch_size == 0)) {
 +                const float mp_thresh = []() {
 +                    const char* e = getenv("FLUX2_MASKPOOL_THRESH");
-+                    return e != nullptr ? (float)atof(e) : 0.45f;
++                    return e != nullptr ? (float)atof(e) : 0.75f;
 +                }();
 +                const int mp_dil = []() {
 +                    const char* e = getenv("FLUX2_MASKPOOL_DIL");
-+                    return e != nullptr ? atoi(e) : 2;
++                    return e != nullptr ? atoi(e) : 1;
 +                }();
 +                const float mp_min_sav = []() {
 +                    const char* e = getenv("FLUX2_MASKPOOL_MIN_SAVINGS");
@@ -308,10 +344,12 @@ index 5b3f443..557c8c8 100644
 +                        mp_drop_idx_.push_back((int32_t)idx);
 +                }
 +
-+                const float savings = (float)mp_drop_idx_.size() / (float)ntok;
-+                if (mp_keep_idx_.size() >= 16 && mp_drop_idx_.size() >= 16 && savings >= mp_min_sav) {
++                // Account for the 1 pooled background super-token that remains active
++                const int64_t dropped = (int64_t)mp_drop_idx_.size();
++                const float savings   = (dropped > 1) ? (float)(dropped - 1) / (float)ntok : 0.0f;
++                if (mp_keep_idx_.size() >= 16 && dropped >= 16 && savings >= mp_min_sav) {
 +                    const int64_t K = (int64_t)mp_keep_idx_.size();
-+                    const int64_t D = (int64_t)mp_drop_idx_.size();
++                    const int64_t D = dropped;
 +                    std::vector<int32_t> scatter_idx((size_t)ntok, (int32_t)K);
 +                    for (int64_t k = 0; k < K; ++k)
 +                        scatter_idx[(size_t)mp_keep_idx_[(size_t)k]] = (int32_t)k;
@@ -327,14 +365,16 @@ index 5b3f443..557c8c8 100644
 +                        mp_keep_mask_[idx] = mask[(size_t)idx] ? 1.0f : 0.0f;
 +                        mp_drop_mask_[idx] = mask[(size_t)idx] ? 0.0f : 1.0f;
 +                    }
-+                    mp_cached_w_   = W;
-+                    mp_cached_h_   = H;
-+                    mp_mask_ready_ = true;
-+                    LOG_INFO("[MaskPool-Diff Flux2] sigma=%.3f active=%lld + 1 / %lld tokens (%.1f%% saved, rms=[%.3f, %.3f], thresh=%.2f, dil=%d)",
++                    mp_cached_w_        = W;
++                    mp_cached_h_        = H;
++                    mp_mask_sigma_      = cur_sigma;
++                    mp_cached_ctx_hash_ = ctx_hash;
++                    mp_mask_ready_      = true;
++                    LOG_INFO("[MaskPool-Diff Flux2] create mask sigma=%.3f active=%lld+1/%lld (%.2f%% saved, rms=[%.3f, %.3f], thresh=%.2f, dil=%d)",
 +                             cur_sigma, (long long)K, (long long)ntok, 100.0 * savings, rms_min, rms_max, mp_thresh, mp_dil);
 +                } else {
-+                    LOG_INFO("[MaskPool-Diff Flux2] dense fallback (active=%zu/%lld, savings=%.1f%%, rms=[%.3f, %.3f], thresh=%.2f)",
-+                             mp_keep_idx_.size(), (long long)ntok, 100.0 * savings, rms_min, rms_max, mp_thresh);
++                    LOG_INFO("[MaskPool-Diff Flux2] dense fallback sigma=%.3f (active=%lld/%lld, candidate_savings=%.2f%%, savings=0.0%%, rms=[%.3f, %.3f], thresh=%.2f)",
++                             cur_sigma, (long long)ntok, (long long)ntok, 100.0 * savings, rms_min, rms_max, mp_thresh);
 +                }
 +            }
 +            mp_prev_sigma_ = cur_sigma;

@@ -274,7 +274,34 @@ Open `http://<host>:8199/` in your browser.
 |---|---|---|---|
 | **`rd-flow-64`** | Hourglass + 16-layer `16×16` core | **1.25–1.6×** (core-only) / **~2×+** with empty `8×8` window skipping | Has native `alpha` channel for zero-training auto-silhouette |
 | **`Qwen-Image-Edit 2511`** | Pure 60-layer RoPE MMDiT | **2.5–3×** | No dense hourglass overhead; reference image gives exact background mask at Step 0 |
-| **`FLUX` / `SD3`** | Pure RoPE MMDiT | **2–3×** | Ideal for solid-background sprite/product generation or masked inpainting |
+| **`FLUX.2-klein-4B`** *(experimental)* | Pure RoPE MMDiT (double + single stream) | **1.10–1.40×** (`512×512`–`640×512`, 4 steps) | Opt-in via `FLUX2_MASKPOOL=1` (`patches/sd-cpp-flux2-maskpool.patch`); dense by default |
+
+### Experimental: FLUX.2-klein-4B (`FLUX2_MASKPOOL=1`)
+
+`patches/sd-cpp-flux2-maskpool.patch` adds opt-in MaskPool-Diff support for `FLUX.2` / `FLUX.2-klein-4B` in `stable-diffusion.cpp` (`sd-cli` & `sd-server`, included in both the Vulkan and CUDA CI workflows).
+
+- **How it works**: Step 1 runs dense, estimates `x0_hat = x_t - sigma * v_pred`, builds a foreground mask by RMS distance from the 4-corner background average + dilation, and reuses that mask across Steps 2..N (including repeated-sigma CFG / multistage evaluations). Dropped background patches receive exact Rectified Flow noise-canceling velocities `v_drop = (x_t - x0_bg_hat) / sigma`.
+- **Dense fallback**: Disabled by default (`FLUX2_MASKPOOL` unset = 100% dense). When enabled, if a detailed scene or corner-touching subject drops below `FLUX2_MASKPOOL_MIN_SAVINGS`, it falls back to dense execution (`0.0%` savings, `0.00/255` MAE vs. dense).
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `FLUX2_MASKPOOL` | Off (`0`) | Set to `1` to enable MaskPool on FLUX.2 / FLUX.2-klein |
+| `FLUX2_MASKPOOL_THRESH` | `0.75` | RMS distance from the 4-corner background estimate above which a patch is kept |
+| `FLUX2_MASKPOOL_DIL` | `1` | Number of 3×3 mask dilation passes |
+| `FLUX2_MASKPOOL_MIN_SAVINGS` | `0.15` | Minimum fraction of image tokens saved `(dropped - 1) / total` before falling back to dense |
+
+#### Measured BC-250 Vulkan Benchmark (`FLUX.2-klein-4B-Q4_0` + `Limbicnation/pixel-art-lora`, 4 steps, seed 42, Euler)
+
+Warm `sd-server` end-to-end latency on AMD BC-250 (`RADV GFX1013`, `Qwen3-4B-Q4_K_M`, `flux2_klein_vae.safetensors`), reporting token savings separately from wall-clock speedup:
+
+| Case | Resolution / CFG | Active Tokens | Token Savings | Dense | `FLUX2_MASKPOOL=1` | Speedup | MAE (/255) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Golden broadsword (solid BG) | `512×512`, CFG 1.0 | 734 / 1024 | 28.32% | 6.12 s | **5.56 s** | **1.10×** | 3.08 |
+| Armored knight (solid BG) | `512×512`, CFG 1.0 | 477 / 1024 | 53.42% | 6.10 s | **4.92 s** | **1.24×** | 12.51 |
+| Health potion (solid BG) | `640×512`, CFG 1.0 | 393 / 1280 | 69.30% | 7.40 s | **5.28 s** | **1.40×** | 9.48 |
+| Armored knight (CFG 2.0, repeated σ) | `512×512`, CFG 2.0 | 477 / 1024 | 53.42% | 10.92 s | **8.51 s** | **1.28×** | 10.66 |
+| Detailed forest scene *(dense fallback)* | `512×512`, CFG 1.0 | 1024 / 1024 | 0.00% | 6.13 s | 6.13 s | 1.00× | **0.00** |
+| Corner-to-corner brick wall *(dense fallback)* | `512×512`, CFG 1.0 | 1024 / 1024 | 0.00% | 6.13 s | 6.14 s | 1.00× | **0.00** |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for C++ / `ggml-vulkan` (`stable-diffusion.cpp`) implementation notes.
 
