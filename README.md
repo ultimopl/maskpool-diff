@@ -181,6 +181,23 @@ Speedups on NVIDIA CUDA closely match AMD BC-250 Vulkan (raw metrics: [results/n
 
 ---
 
+## Prebuilt Binaries (GitHub Releases)
+
+Skip compiling `stable-diffusion.cpp` from source — download prebuilt `sd-cli` & `sd-server` binaries with both `RD_FLOW_MASKPOOL=1` and `QWEN_MASKPOOL=1` baked in from [**Releases (`v0.1.0`)**](https://github.com/ultimopl/maskpool-diff/releases/tag/v0.1.0):
+
+| Backend | Archive | Notes |
+|---|---|---|
+| **Linux x86_64 Vulkan** | [`maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz) | Includes `sd-cli` + `sd-server` (requires `libvulkan.so.1`) |
+| **Linux x86_64 CUDA** | *Planned via CI build* | Use [Notebook 02](notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb) or build locally with `-DSD_CUDA=ON` |
+
+```bash
+curl -LO https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz
+tar -xzf maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz
+RD_FLOW_MASKPOOL=1 ./sd-cli --model rd-flow-64-f32.gguf --llm qwen3-vl-4b-l27-q8_0.gguf -p "pixel art knight, transparent background" -o out.png
+```
+
+---
+
 ## Setup and tests
 
 With uv and Python 3.11 or newer, run these commands from the repository root.
