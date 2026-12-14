@@ -116,7 +116,18 @@ def make_auto_sparse_forward(
     eff_warmup = 0 if has_step1_mask else warmup_steps
 
     if state is None:
-        state = {"step": 0, "keep_idx": None, "drop_idx": None, "mask16": None, "mask32": None, "mask64": None, "mask_source": "auto"}
+        state = {
+            "step": 0,
+            "keep_idx": None,
+            "drop_idx": None,
+            "mask16": None,
+            "mask32": None,
+            "mask64": None,
+            "mask_source": "auto",
+            "first_sparse_step": None,
+        }
+    else:
+        state.setdefault("first_sparse_step", None)
 
     def _set_mask16(mask16_dil, source_name):
         if mask16_dil.sum() < 16:
@@ -131,7 +142,14 @@ def make_auto_sparse_forward(
     def auto_sparse_forward(self, x_t, t, style, source, text, text_mask, pal=None, attrs=None, sc=None, bg=None):
         state["step"] += 1
         s = state["step"]
-        if s <= eff_warmup or s > (steps - tail_steps) or layer_start >= layer_end:
+        n_layers = len(self.core) if hasattr(self, "core") else None
+        if n_layers is not None:
+            ls = max(0, min(n_layers, int(layer_start)))
+            le = max(ls, min(n_layers, int(layer_end)))
+        else:
+            ls = max(0, int(layer_start))
+            le = max(ls, int(layer_end))
+        if s <= eff_warmup or s > (steps - tail_steps) or ls >= le:
             return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
         if not has_step1_mask and sc is None:
             return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
@@ -151,9 +169,9 @@ def make_auto_sparse_forward(
                 ).to(x_t.device)
                 _set_mask16(m16, "predicted_bw")
             else:
-                alpha_pred = sc[0, :, :, 3]
-                p16 = F.max_pool2d(alpha_pred[None, None], 4, stride=4)
-                mask16 = (p16 > alpha_thresh).float()
+                alpha_pred = sc[:, :, :, 3]
+                p16 = F.max_pool2d(alpha_pred[:, None], 4, stride=4)
+                mask16 = (p16 > alpha_thresh).any(dim=0, keepdim=True).float()
                 for _ in range(max(0, int(dilation))):
                     mask16 = F.max_pool2d(mask16, 3, stride=1, padding=1)
                 _set_mask16(mask16[0, 0] > 0, "auto")
@@ -162,6 +180,9 @@ def make_auto_sparse_forward(
         drop_idx = state["drop_idx"]
         if len(drop_idx) == 0:
             return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
+
+        if state.get("first_sparse_step") is None:
+            state["first_sparse_step"] = s
 
         cfg = self.cfg
         B = x_t.shape[0]
@@ -219,10 +240,6 @@ def make_auto_sparse_forward(
         nan_s = torch.full((S, 2), float("nan"), device=x_t.device)
         mod = self.core_ada(F.silu(c)).view(B, 6, cfg.dc)
 
-        n_layers = len(self.core)
-        ls = max(0, min(n_layers, int(layer_start)))
-        le = max(ls, min(n_layers, int(layer_end)))
-
         # Pre-sparse dense core layers [0 .. ls)
         prefix_toks = torch.cat(parts, 1)
         hc_cur = hc_full + self.modality[2]
@@ -267,6 +284,23 @@ def make_auto_sparse_forward(
         return self.x_head(u0).view(B, self.n0, self.n0, CHANNELS), u0
 
     return types.MethodType(auto_sparse_forward, model), state
+
+
+def active_token_count(state, total_tokens=256):
+    keep_idx = state.get("keep_idx")
+    drop_idx = state.get("drop_idx")
+    if keep_idx is not None and drop_idx is not None and len(drop_idx) > 0:
+        return len(keep_idx) + 1
+    return total_tokens
+
+
+def format_bench_summary(state, t_dense, t_sparse, total_tokens=256):
+    first_step = state.get("first_sparse_step")
+    k = active_token_count(state, total_tokens=total_tokens)
+    speedup = t_dense / max(t_sparse, 1e-9)
+    if first_step is None:
+        return f"Dense: {t_dense:.2f}s | Auto-Sparse (dense fallback, {k}/{total_tokens} tokens): {t_sparse:.2f}s | Speedup: {speedup:.2f}x"
+    return f"Dense: {t_dense:.2f}s | Auto-Sparse ({k}/{total_tokens} tokens from step {first_step}): {t_sparse:.2f}s | Speedup: {speedup:.2f}x"
 
 
 def main():
@@ -314,8 +348,7 @@ def main():
     img_sparse = pipe(args.prompt, n=1, seed=args.seed, transparent=True, steps=args.steps)[0]
     t_sparse = time.perf_counter() - t0
 
-    k = len(state["keep_idx"]) if state["keep_idx"] is not None else 256
-    print(f"Dense: {t_dense:.2f}s | Auto-Sparse ({k + 1}/256 tokens from step {args.warmup + 1}): {t_sparse:.2f}s | Speedup: {t_dense / t_sparse:.2f}x")
+    print(format_bench_summary(state, t_dense, t_sparse))
 
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     grid = Image.new("RGBA", (64 * 2 + 12, 64 + 8), (32, 36, 48, 255))

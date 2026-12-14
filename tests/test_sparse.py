@@ -5,7 +5,12 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from experiments.rdflow_sparse_bench import _sparse_window_level, make_auto_sparse_forward
+from experiments.rdflow_sparse_bench import (
+    _sparse_window_level,
+    active_token_count,
+    format_bench_summary,
+    make_auto_sparse_forward,
+)
 from silhouette_net import MicroSilhouettePredictor, load_bw_mask16, train_predictor
 
 
@@ -244,3 +249,238 @@ def test_bw_mask_and_micro_predictor_step1_sparse(inputs, tmp_path):
     assert dense.call_count == 0
     assert st_p["mask_source"] == "predicted_bw"
     assert seen_lens == [3 + 36 + 1]
+
+
+def _make_toy_model(tokens, block_fn=None):
+    if block_fn is None:
+        def block_fn(h, mod, attend):
+            return attend(lambda x, xy, sin, mask: x, h)
+
+    identity = lambda h, *args: h
+    cfg = SimpleNamespace(
+        attrs=False, bg_mode=False, self_cond=False, text_adapter=False,
+        palette_tokens=False, n_registers=1, head_dim=4, rope_theta=10000, dc=4,
+    )
+    return SimpleNamespace(
+        cfg=cfg, n0=64, n1=32, nc=16, null_text=torch.zeros(1, 4),
+        registers=torch.zeros(1, 4), modality=torch.zeros(3, 4),
+        t_mlp=identity, style=lambda _: 0, source=lambda _: 0,
+        text_pool=torch.nn.Linear(4, 4), text_proj=torch.nn.Linear(4, 4),
+        inp=lambda _: tokens, down0=identity, down1=identity, merge0=identity, merge1=identity,
+        core_ada=lambda c: torch.zeros(c.shape[0], 24), core=[block_fn],
+        split1=identity, split0=identity, skip1=lambda x: x[..., :4], skip0=lambda x: x[..., :4],
+        up1=identity, up0=identity, out_norm=identity, x_head=lambda x: x.repeat_interleave(16, 1),
+    )
+
+
+def test_load_bw_mask16_preserves_thin_strokes_on_rectangular_masks():
+    mask_wide = torch.zeros(8, 64)
+    mask_wide[:, 1] = 1
+    out_wide = load_bw_mask16(mask_wide, dilation=0)
+    assert out_wide.shape == (16, 16)
+    assert out_wide.any()
+    assert out_wide[:, 0].all()
+
+    mask_tall = mask_wide.T
+    out_tall = load_bw_mask16(mask_tall, dilation=0)
+    assert out_tall.shape == (16, 16)
+    assert out_tall.any()
+    assert out_tall[0, :].all()
+
+
+def test_batch_mask_union_auto_and_predictor(inputs):
+    # Two batch items with disjoint foreground regions: top-left and bottom-right.
+    sc = torch.full((2, 64, 64, 4), -1.0)
+    sc[0, 0:16, 0:16, 3] = 1.0     # patches [0:4, 0:4]
+    sc[1, 48:64, 48:64, 3] = 1.0   # patches [12:16, 12:16]
+    batch_inputs = dict(
+        x_t=torch.zeros_like(sc), t=None, style=None, source=None,
+        text=torch.zeros(2, 1, 4), text_mask=torch.ones(2, 1, dtype=torch.bool), sc=sc,
+    )
+    model = _make_toy_model(torch.zeros(2, 256, 4))
+    dense = Mock()
+    fwd, st = make_auto_sparse_forward(model, dense, steps=4, warmup_steps=0, tail_steps=0, dilation=0)
+    fwd(**batch_inputs)
+    assert st["mask16"][0:4, 0:4].all()
+    assert st["mask16"][12:16, 12:16].all()
+    assert int(st["mask16"].sum()) == 32  # 16 + 16 union
+
+    # Predictor union across batch items
+    pred = MicroSilhouettePredictor(text_dim=4, hidden_dim=8)
+    fixed_logits = torch.full((2, 16, 16), -10.0)
+    fixed_logits[0, 0:4, 0:4] = 10.0
+    fixed_logits[1, 12:16, 12:16] = 10.0
+    pred.forward = lambda pooled_text: fixed_logits
+    m16 = pred.predict_mask16(torch.zeros(2, 4), thresh=0.5, dilation=0)
+    assert m16[0:4, 0:4].all()
+    assert m16[12:16, 12:16].all()
+    assert int(m16.sum()) == 32
+
+
+def test_active_token_count_and_first_sparse_step_reporting(inputs):
+    model = _make_toy_model(torch.zeros(1, 256, 4))
+
+    # 1. Full mask -> dense fallback: 256/256, no first_sparse_step
+    dense = Mock()
+    full_inputs = dict(inputs, sc=torch.ones_like(inputs["sc"]))
+    fwd_full, st_full = make_auto_sparse_forward(model, dense, steps=4, warmup_steps=0, tail_steps=0)
+    fwd_full(**full_inputs)
+    assert active_token_count(st_full) == 256
+    assert st_full["first_sparse_step"] is None
+    assert "dense fallback, 256/256 tokens" in format_bench_summary(st_full, 1.0, 1.0)
+
+    # 2. Disabled sparse interval -> dense fallback: 256/256, no first_sparse_step
+    dense_dis = Mock()
+    fwd_dis, st_dis = make_auto_sparse_forward(model, dense_dis, steps=4, warmup_steps=0, tail_steps=0, layer_start=8, layer_end=8)
+    fwd_dis(**inputs)
+    assert active_token_count(st_dis) == 256
+    assert st_dis["first_sparse_step"] is None
+    assert "dense fallback, 256/256 tokens" in format_bench_summary(st_dis, 1.0, 1.0)
+
+    # 2b. Out-of-range sparse interval entirely beyond the last block (16-block model, [16, 17)) or below 0 ([-2, 0))
+    model16 = _make_toy_model(torch.zeros(1, 256, 4))
+    model16.core = [model16.core[0]] * 16
+    for ls_bad, le_bad in [(16, 17), (20, 25), (-2, 0)]:
+        dense_oor = Mock()
+        fwd_oor, st_oor = make_auto_sparse_forward(
+            model16, dense_oor, steps=4, warmup_steps=0, tail_steps=0,
+            layer_start=ls_bad, layer_end=le_bad, sparse_windows=False,
+        )
+        assert fwd_oor(**inputs) is dense_oor.return_value
+        dense_oor.assert_called_once()
+        assert active_token_count(st_oor) == 256
+        assert st_oor["first_sparse_step"] is None
+        assert "dense fallback, 256/256 tokens" in format_bench_summary(st_oor, 1.0, 1.0)
+
+    # 3. Auto mode with warmup=2 -> first sparse step is 3
+    dense_auto = Mock()
+    fwd_auto, st_auto = make_auto_sparse_forward(model, dense_auto, steps=5, warmup_steps=2, tail_steps=1, dilation=1)
+    for _ in range(5):
+        fwd_auto(**inputs)
+    assert st_auto["first_sparse_step"] == 3
+    assert active_token_count(st_auto) == 37
+    assert "37/256 tokens from step 3" in format_bench_summary(st_auto, 2.0, 1.0)
+
+    # 4. Explicit B/W mask bypasses warmup=4 -> first sparse step is 1
+    bw = torch.zeros(16, 16)
+    bw[4:8, 4:8] = 1.0
+    dense_bw = Mock()
+    fwd_bw, st_bw = make_auto_sparse_forward(model, dense_bw, steps=4, warmup_steps=4, tail_steps=1, dilation=1, init_mask=bw)
+    fwd_bw(**dict(inputs, sc=None))
+    assert st_bw["first_sparse_step"] == 1
+    assert active_token_count(st_bw) == 37
+    assert "37/256 tokens from step 1" in format_bench_summary(st_bw, 2.0, 1.0)
+
+    # 5. Predicted B/W mask bypasses warmup=4 -> first sparse step is 1
+    pred = MicroSilhouettePredictor(text_dim=4, hidden_dim=8)
+    logits = torch.full((1, 16, 16), -10.0)
+    logits[0, 4:8, 4:8] = 10.0
+    pred.forward = lambda pooled_text: logits
+    dense_pr = Mock()
+    fwd_pr, st_pr = make_auto_sparse_forward(model, dense_pr, steps=4, warmup_steps=4, tail_steps=1, dilation=1, silhouette_predictor=pred)
+    fwd_pr(**dict(inputs, sc=None))
+    assert st_pr["first_sparse_step"] == 1
+    assert active_token_count(st_pr) == 37
+    assert "37/256 tokens from step 1" in format_bench_summary(st_pr, 2.0, 1.0)
+
+
+def test_ui_concurrent_requests_serialized_and_restores_forward(inputs, monkeypatch):
+    import json
+    import threading
+    import time
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from PIL import Image
+    import ui
+
+    model = _make_toy_model(torch.zeros(1, 256, 4))
+
+    def orig_forward(*args, **kwargs):
+        time.sleep(0.01)
+        return torch.zeros(1, 64, 64, 4), torch.zeros(1, 256, 4)
+
+    model.forward = orig_forward
+
+    class FakePipe:
+        def __init__(self, m):
+            self.model = m
+
+        def read(self, prompt):
+            return None
+
+        def __call__(self, prompt, n=1, seed=42, transparent=True, steps=16):
+            # Call model.forward for 2 steps so mid-run interleaving would corrupt state if unlocked.
+            for _ in range(2):
+                time.sleep(0.015)
+                self.model.forward(**dict(inputs, sc=None))
+            # Encode whether sparse forward was active into a deterministic solid color image.
+            color = (10, 20, 30, 255) if self.model.forward is orig_forward else (40, 50, 60, 255)
+            return [Image.new("RGBA", (64, 64), color)]
+
+    pipe = FakePipe(model)
+    monkeypatch.setattr(ui, "PIPE", pipe)
+    monkeypatch.setattr(ui, "ORIG_FORWARD", orig_forward)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ui.Handler)
+    port = srv.server_address[1]
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+
+    def post_run(payload):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/run",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    # Two distinct B/W masks: 4x4 (16 + 1 = 17 tokens at dil=0) vs 6x6 (36 + 1 = 37 tokens at dil=0)
+    m_small = [0] * 256
+    for r in range(4, 8):
+        for c in range(4, 8):
+            m_small[r * 16 + c] = 1
+    m_large = [0] * 256
+    for r in range(4, 10):
+        for c in range(4, 10):
+            m_large[r * 16 + c] = 1
+
+    req_a = {"prompt": "sword", "maskMode": "bw", "bwMask": m_small, "dilation": 0, "warmup": 4, "tail": 0}
+    req_b = {"prompt": "shield", "maskMode": "bw", "bwMask": m_large, "dilation": 0, "warmup": 4, "tail": 0}
+
+    try:
+        seq_a = post_run(req_a)
+        seq_b = post_run(req_b)
+        assert seq_a["activeTokens"] == 17
+        assert seq_b["activeTokens"] == 37
+        assert pipe.model.forward is orig_forward
+
+        results = {}
+        barrier = threading.Barrier(2)
+
+        def worker(key, payload):
+            barrier.wait()
+            results[key] = post_run(payload)
+
+        ta = threading.Thread(target=worker, args=("a", req_a))
+        tb = threading.Thread(target=worker, args=("b", req_b))
+        ta.start()
+        tb.start()
+        ta.join()
+        tb.join()
+
+        assert results["a"]["activeTokens"] == seq_a["activeTokens"] == 17
+        assert results["b"]["activeTokens"] == seq_b["activeTokens"] == 37
+        assert results["a"]["sparsePng"] == seq_a["sparsePng"]
+        assert results["b"]["sparsePng"] == seq_b["sparsePng"]
+        assert pipe.model.forward is orig_forward
+
+        # Full mask via UI should report 256 (not 257)
+        req_full = {"prompt": "full", "maskMode": "bw", "bwMask": [1] * 256, "dilation": 0, "warmup": 0, "tail": 0}
+        res_full = post_run(req_full)
+        assert res_full["activeTokens"] == 256
+        assert pipe.model.forward is orig_forward
+    finally:
+        srv.shutdown()
+        srv.server_close()

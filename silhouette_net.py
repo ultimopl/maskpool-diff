@@ -49,12 +49,11 @@ def load_bw_mask16(mask_source, thresh: float = 0.5, dilation: int = 1, device=N
         t = t.to(device)
 
     m4 = t[None, None]
-    if m4.shape[-2:] != (16, 16):
-        # Max-pool / area downscale so thin 1px strokes are never lost
-        if m4.shape[-2] >= 16 and m4.shape[-1] >= 16:
-            m4 = F.adaptive_max_pool2d(m4, (16, 16))
-        else:
-            m4 = F.interpolate(m4, size=(16, 16), mode="nearest")
+    h, w = m4.shape[-2], m4.shape[-1]
+    if h > 16 or w > 16:
+        m4 = F.adaptive_max_pool2d(m4, (min(h, 16), min(w, 16)))
+    if m4.shape[-2] < 16 or m4.shape[-1] < 16:
+        m4 = F.interpolate(m4, size=(16, 16), mode="nearest")
 
     mask = (m4 > thresh).float()
     for _ in range(max(0, int(dilation))):
@@ -98,8 +97,8 @@ class MicroSilhouettePredictor(nn.Module):
     ) -> torch.Tensor:
         """Predict a [16, 16] bool mask from pooled_text [B, text_dim] in < 1 ms."""
         logits = self.forward(pooled_text)
-        probs = torch.sigmoid(logits[0:1, None])  # [1, 1, 16, 16]
-        mask = (probs > thresh).float()
+        probs = torch.sigmoid(logits)
+        mask = (probs > thresh).any(dim=0)[None, None].float()  # [1, 1, grid_size, grid_size]
         for _ in range(max(0, int(dilation))):
             mask = F.max_pool2d(mask, 3, stride=1, padding=1)
         out = mask[0, 0] > 0

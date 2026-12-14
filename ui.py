@@ -11,15 +11,17 @@ import io
 import json
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from experiments.rdflow_sparse_bench import make_auto_sparse_forward
+from experiments.rdflow_sparse_bench import active_token_count, make_auto_sparse_forward
 
 PIPE = None
 ORIG_FORWARD = None
 PREDICTOR = None
+INFER_LOCK = threading.Lock()
 
 HTML = r"""<!DOCTYPE html>
 <html lang="en">
@@ -282,24 +284,28 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send_json(400, {"error": "No Stage-1 predictor loaded (start ui.py with --silhouette-ckpt <path.pt>)"})
                 pred = PREDICTOR
 
-            PIPE.read(prompt)
-            PIPE.model.forward = ORIG_FORWARD
-            t0 = time.perf_counter()
-            img_d = PIPE(prompt, n=1, seed=seed, transparent=True, steps=16)[0]
-            td = time.perf_counter() - t0
+            with INFER_LOCK:
+                try:
+                    PIPE.read(prompt)
+                    PIPE.model.forward = ORIG_FORWARD
+                    t0 = time.perf_counter()
+                    img_d = PIPE(prompt, n=1, seed=seed, transparent=True, steps=16)[0]
+                    td = time.perf_counter() - t0
 
-            fn, st = make_auto_sparse_forward(
-                PIPE.model, ORIG_FORWARD,
-                steps=16, warmup_steps=wu, tail_steps=tl,
-                layer_start=ls, layer_end=le, alpha_thresh=at, dilation=dil,
-                sparse_windows=sw, init_mask=init_mask, silhouette_predictor=pred,
-            )
-            PIPE.model.forward = fn
-            t0 = time.perf_counter()
-            img_s = PIPE(prompt, n=1, seed=seed, transparent=True, steps=16)[0]
-            ts = time.perf_counter() - t0
+                    fn, st = make_auto_sparse_forward(
+                        PIPE.model, ORIG_FORWARD,
+                        steps=16, warmup_steps=wu, tail_steps=tl,
+                        layer_start=ls, layer_end=le, alpha_thresh=at, dilation=dil,
+                        sparse_windows=sw, init_mask=init_mask, silhouette_predictor=pred,
+                    )
+                    PIPE.model.forward = fn
+                    t0 = time.perf_counter()
+                    img_s = PIPE(prompt, n=1, seed=seed, transparent=True, steps=16)[0]
+                    ts = time.perf_counter() - t0
+                finally:
+                    PIPE.model.forward = ORIG_FORWARD
 
-            k = (len(st["keep_idx"]) + 1) if st["keep_idx"] is not None else 256
+            k = active_token_count(st)
             return self._send_json(200, {
                 "densePng": img_to_b64(img_d),
                 "sparsePng": img_to_b64(img_s),
@@ -307,6 +313,7 @@ class Handler(BaseHTTPRequestHandler):
                 "tSparse": round(ts, 2),
                 "speedup": round(td / max(ts, 0.01), 2),
                 "activeTokens": k,
+                "firstSparseStep": st.get("first_sparse_step"),
                 "layerStart": ls,
                 "layerEnd": le,
                 "sparseWindows": sw,
