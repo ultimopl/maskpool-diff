@@ -128,6 +128,20 @@ QWEN_MASKPOOL=1 sd-cli --diffusion-model qwen-image-edit-2511-Q4_0.gguf -r ref.p
 
 ![Reference vs Dense vs Qwen-Image-Edit MaskPool Comparison](results/qwen_maskpool_compare.png)
 
+#### 6-Character Silhouette Sweep (`Qwen-Image-Edit 2511`, `512×512`, `dil=2`)
+Across 6 diverse character silhouettes (compact → bulky/winged), every edit speeds up cleanly on the 60-layer MMDiT with zero background noise or seams (raw metrics: [results/qwen_char_bench_6.json](results/qwen_char_bench_6.json)):
+
+| Character → Edit | Active Tokens (`dil=2`) | Steps 2–4 (`s/it`) | Per-Step Speedup | Total Sampling |
+|---|---:|---:|---:|---:|
+| **Tiny Fairy → Autumn Fairy** | 562 / 1024 (55.0%) | 7.09 → **4.11** | **1.73×** | 46.5s → **35.1s** (1.33×) |
+| **Crimson Knight → Emerald Paladin** | 570 / 1024 (55.8%) | 6.83 → **4.23** | **1.61×** | 45.2s → **34.5s** (1.31×) |
+| **Goblin Archer → Frost Goblin** | 656 / 1024 (64.2%) | 6.64 → **4.64** | **1.43×** | 44.5s → **36.8s** (1.21×) |
+| **Arcane Mage → Fire Mage** | 770 / 1024 (75.3%) | 7.01 → **5.29** | **1.33×** | 46.2s → **39.2s** (1.18×) |
+| **Winged Angel → Dark Valkyrie** | 868 / 1024 (84.9%) | 6.70 → **6.09** | **1.10×** | 46.0s → **42.2s** (1.09×) |
+| **Orc Berserker → Magma Orc** | 910 / 1024 (89.0%) | 6.71 → **6.07** | **1.11×** | 45.1s → **42.0s** (1.07×) |
+
+![6-Character Qwen-Image-Edit Dense vs MaskPool Sweep](results/qwen_char_bench_6.png)
+
 ### 7. Step-1 B/W Binary Mask (Manual & Stage-1 Micro Predictor, Zero Warmup)
 Supplying a `16×16` B/W binary mask directly (`--bw-mask`) or predicting it in **`< 1 ms`** with `MicroSilhouettePredictor` (`silhouette_net.py`, 792K params, `0.35–0.56 ms` on CPU) eliminates the 4 dense warmup steps completely (14 sparse steps + 2 dense tail steps):
 
