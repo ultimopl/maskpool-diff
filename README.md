@@ -165,7 +165,7 @@ Run and benchmark MaskPool-Diff directly on NVIDIA GPUs (**Free T4 16GB**, **L4*
 | Notebook | What it benchmarks | Launch |
 |---|---|---|
 | [notebooks/01_rdflow64_nvidia_benchmark.ipynb](notebooks/01_rdflow64_nvidia_benchmark.ipynb) | **RD-Flow-64 (PyTorch CUDA)** — single-sprite mode breakdown, 12-character silhouette sweep (`dil=1` vs `dil=0`), and Step-1 B/W binary mask | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ultimopl/maskpool-diff/blob/main/notebooks/01_rdflow64_nvidia_benchmark.ipynb) |
-| [notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb](notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb) | **Qwen-Image-Edit 2511 (`sd-cpp` CUDA)** — builds `sd-cli` with `-DSD_CUDA=ON`, applies the MaskPool patch, and benchmarks Dense vs `QWEN_MASKPOOL=1` | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ultimopl/maskpool-diff/blob/main/notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb) |
+| [notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb](notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb) | **Qwen-Image-Edit 2511 (`sd-cpp` CUDA)** — downloads the prebuilt CUDA `sd-cli` from Release `v0.1.0` (~10s) and benchmarks Dense vs `QWEN_MASKPOOL=1` | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ultimopl/maskpool-diff/blob/main/notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb) |
 
 ### Validated Results on NVIDIA Tesla T4 (14.6 GB VRAM, CUDA 13.0)
 Speedups on NVIDIA CUDA closely match AMD BC-250 Vulkan (raw metrics: [results/nvidia_rdflow_results.json](results/nvidia_rdflow_results.json), [results/nvidia_qwen_results.json](results/nvidia_qwen_results.json)):
@@ -187,12 +187,18 @@ Skip compiling `stable-diffusion.cpp` from source — download prebuilt `sd-cli`
 
 | Backend | Archive | Notes |
 |---|---|---|
-| **Linux x86_64 Vulkan** | [`maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz) | Includes `sd-cli` + `sd-server` (requires `libvulkan.so.1`) |
-| **Linux x86_64 CUDA** | *Planned via CI build* | Use [Notebook 02](notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb) or build locally with `-DSD_CUDA=ON` |
+| **Linux x86_64 Vulkan** | [`maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz) | Includes `sd-cli` + `sd-server` (requires `libvulkan.so.1`; verify with [`SHA256SUMS-vulkan.txt`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/SHA256SUMS-vulkan.txt)) |
+| **Linux x86_64 CUDA** | [`maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz) | Includes `sd-cli` + `sd-server` built with CUDA 12.6 for SM `75;80;86;89;90` (T4, A100, RTX 30/40, H100; verify with [`SHA256SUMS-cuda.txt`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/SHA256SUMS-cuda.txt)). On CUDA 13 hosts without `libcudart.so.12`, install `nvidia-cuda-runtime-cu12 nvidia-cublas-cu12` via pip. |
 
 ```bash
+# Vulkan (AMD / Intel / NVIDIA)
 curl -LO https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz
 tar -xzf maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz
+
+# CUDA (NVIDIA T4 / L4 / RTX 30xx-40xx / A100 / H100)
+curl -LO https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz
+tar -xzf maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz
+
 RD_FLOW_MASKPOOL=1 ./sd-cli --model rd-flow-64-f32.gguf --llm qwen3-vl-4b-l27-q8_0.gguf -p "pixel art knight, transparent background" -o out.png
 ```
 
