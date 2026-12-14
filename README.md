@@ -155,6 +155,17 @@ Supplying a `16×16` B/W binary mask directly (`--bw-mask`) or predicting it in 
 
 ---
 
+## Google Colab (NVIDIA CUDA Validation)
+
+Run and benchmark MaskPool-Diff directly on NVIDIA GPUs (**Free T4 16GB**, **L4**, or **A100**) with zero local setup:
+
+| Notebook | What it benchmarks | Launch |
+|---|---|---|
+| [notebooks/01_rdflow64_nvidia_benchmark.ipynb](notebooks/01_rdflow64_nvidia_benchmark.ipynb) | **RD-Flow-64 (PyTorch CUDA)** — single-sprite mode breakdown, 12-character silhouette sweep (`dil=1` vs `dil=0`), and Step-1 B/W binary mask | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ultimopl/maskpool-diff/blob/main/notebooks/01_rdflow64_nvidia_benchmark.ipynb) |
+| [notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb](notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb) | **Qwen-Image-Edit 2511 (`sd-cpp` CUDA)** — builds `sd-cli` with `-DSD_CUDA=ON`, applies the MaskPool patch, and benchmarks Dense vs `QWEN_MASKPOOL=1` | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ultimopl/maskpool-diff/blob/main/notebooks/02_qwen_image_edit_nvidia_benchmark.ipynb) |
+
+---
+
 ## Setup and tests
 
 With uv and Python 3.11 or newer, run these commands from the repository root.
