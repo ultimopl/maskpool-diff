@@ -6,7 +6,12 @@ from experiments.rdflow_sparse_bench import (
     make_auto_sparse_forward,
 )
 from maskpool_diff.api import MaskPool, MaskPoolConfig, MaskPoolStats
-from silhouette_net import MicroSilhouettePredictor, load_bw_mask16
+from silhouette_net import (
+    MicroSilhouettePredictor,
+    load_bw_mask16,
+    load_silhouette_manifest,
+    parse_bw_grid16,
+)
 
 __all__ = [
     "MaskPool",
@@ -16,5 +21,7 @@ __all__ = [
     "active_token_count",
     "format_bench_summary",
     "load_bw_mask16",
+    "load_silhouette_manifest",
     "make_auto_sparse_forward",
+    "parse_bw_grid16",
 ]

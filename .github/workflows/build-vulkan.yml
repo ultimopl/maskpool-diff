@@ -53,8 +53,10 @@ jobs:
 
       - name: Package Vulkan archive and checksum
         run: |
-          mkdir -p dist
-          tar -C sd-cpp/build/bin -czf dist/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz sd-cli sd-server
+          mkdir -p dist/pkg
+          cp sd-cpp/build/bin/sd-cli sd-cpp/build/bin/sd-server dist/pkg/
+          cp "$GITHUB_WORKSPACE/LICENSE" "$GITHUB_WORKSPACE/THIRD_PARTY_NOTICES.md" dist/pkg/
+          tar -C dist/pkg -czf dist/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz sd-cli sd-server LICENSE THIRD_PARTY_NOTICES.md
           cd dist
           sha256sum maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz > SHA256SUMS-vulkan.txt
           ls -lh maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz

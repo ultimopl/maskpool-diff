@@ -49,6 +49,8 @@ When generating sprites, characters, or isolated objects on transparent or solid
 
 ## Verified Benchmarks (`rd-flow-64`, 16 steps, `bc250`)
 
+> **Benchmark Asset & Model Notice:** Comparison sprites in Sections 1–5 and 7 were generated with [RD Flow 64 by Retro Diffusion](https://retrodiffusion.ai) for noncommercial benchmarking. Per the [RD Flow 64 Model License](https://github.com/Retro-Diffusion/rd-flow-64/blob/main/MODEL_LICENSE.md), RD Flow 64 weights are licensed for noncommercial use only and **generated outputs (including alpha masks) must not be used to train or improve ML models**.
+
 ### 1. Known-Mask Core Pruning (Dense vs. Hard Drop vs. 1 Pooled BG Token)
 
 | Mode | Active `16×16` Core Tokens | Denoising Time | Speedup | Visual Result |
@@ -287,7 +289,7 @@ MaskPool-Diff is a **sparsity-dependent** optimization, not a universal speedup:
 - **Preserved background in `Qwen-Image-Edit`**: Dropped background patches use the analytic flow velocity `v_bg = (x_t - ref) / sigma`, which locks the outer region to the reference image's background. Asking the prompt to recolor or replace the background will cause a visible seam at the mask boundary — use `QWEN_MASKPOOL=1` only for foreground edits that keep the original background.
 - **Thin 1px outlines need dense tail steps**: Running sparse all the way to the final step (`--tail 0`) can slightly jitter 1px pixel-art outlines on narrow geometry (e.g., sword blades). Keeping 1–2 final dense tail steps (`4-10-2` sandwich) fixes this at a small latency cost.
 - **Fixed non-DiT overhead**: Text encoding (`Qwen3-VL` / `Qwen2.5-VL`), VAE encode/decode, and initial model weight loading are unaffected, so total wall-clock speedup is smaller than per-step DiT speedup on short (e.g. 4-step) runs.
-- **Stage-1 predictor domain fit**: `MicroSilhouettePredictor` is a lightweight MLP that only generalizes to the prompt/asset distribution it is trained on; out-of-distribution prompts should fall back to zero-training Auto-Silhouette or a manual B/W mask.
+- **Stage-1 predictor domain fit & data provenance**: `MicroSilhouettePredictor` is a lightweight MLP that only generalizes to the prompt/asset distribution it is trained on; out-of-distribution prompts should fall back to zero-training Auto-Silhouette or a manual B/W mask. Train `MicroSilhouettePredictor` only on independently drawn, procedural, or permissively licensed silhouette datasets (never on outputs of models whose license forbids training on generated images).
 
 ---
 
@@ -308,5 +310,7 @@ MaskPool-Diff is a **sparsity-dependent** optimization, not a universal speedup:
 - [x] Port Known-Background Token Pooling to `Qwen-Image-Edit` 60-layer MMDiT in `stable-diffusion.cpp`
 - [x] Optional Stage-1 micro B/W silhouette predictor (`16×16` binary mask in `<5 ms`) & direct B/W mask input (`silhouette_net.py`)
 
-## License
-MIT — see [LICENSE](LICENSE).
+## License & Third-Party Notices
+
+- **Original MaskPool-Diff code:** MIT — see [LICENSE](LICENSE).
+- **Third-party code & models:** See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). No model weights are distributed in this repository or its release archives. Users downloading models separately must comply with each model's license, including the [RD Flow 64 Model License](https://github.com/Retro-Diffusion/rd-flow-64/blob/main/MODEL_LICENSE.md) (noncommercial use; no training on outputs) and the Apache 2.0 licenses for Qwen models and prompt readers.
