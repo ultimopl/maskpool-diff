@@ -43,3 +43,14 @@ Implemented in [patches/sd-cpp-qwen-image-maskpool.patch](patches/sd-cpp-qwen-im
 - Apply **Gather + 1 Pooled BG Token** to *both* `target_latents` and `ref_latents`, slice `pe` and `modulate_index` to `[n_txt, K+1, K+1]`, and run all 60 MMDiT blocks on the compact sequence.
 - **Velocity-prediction detail**: Because `Qwen-Image-Edit` predicts flow velocity `v = (x_t - x_0) / sigma` (not clean `x_0`), dropped background pixels have independent per-pixel Gaussian noise. After scattering active outputs via `ggml_get_rows(..., scatter_map)`, substitute the exact analytic background velocity `v_bg = (img_orig - ref_orig) / sigma` on dropped patches, guaranteeing exact zero-noise preservation of the reference background at `sigma = 0`.
 - **Runtime controls**: `QWEN_MASKPOOL=1`, `QWEN_MASKPOOL_THRESH=0.25`, `QWEN_MASKPOOL_DIL=2`, `QWEN_MASKPOOL_MIN_T=0`.
+
+---
+
+## 4. Porting to `FLUX.2` / `FLUX.2-klein-4B` (`flux.hpp` + `flux2_maskpool.hpp` in `stable-diffusion.cpp`) — Experimental
+
+Implemented in [patches/sd-cpp-flux2-maskpool.patch](patches/sd-cpp-flux2-maskpool.patch) (`flux2_maskpool.hpp`, `flux.hpp`, `model.hpp`, `sampling.cpp`) and verified on AMD BC-250 (`RADV GFX1013` Vulkan, **1.10–1.40×** end-to-end speedup; `0.00/255` MAE on dense fallback):
+
+- **Step-1 auto-masking**: Step 1 runs dense, estimates `x0_hat = x_t - sigma * v_pred`, computes patch-wise RMS distance from the 4-corner background average + `FLUX2_MASKPOOL_DIL` (default `1`) dilation, and caches the mask for Steps 2..N (including repeated-sigma CFG evaluations).
+- **Per-generation state reset**: `DiffusionModel::reset_maskpool_state()` is invoked by `sample()` in `sampling.cpp` at the start of every generation so consecutive requests (including 1-step → 2-step transitions at `sigma=1.0`) never inherit a stale mask.
+- **Exact Rectified Flow noise-canceling scatter**: Dropped background patches receive `v_drop = (img_orig - x0_bg_hat) / sigma`, where `x0_bg_hat = bg_pool - sigma * v_bg`, cancelling independent per-pixel Gaussian noise and preserving spotless solid backgrounds at `sigma = 0`.
+- **Runtime controls**: `FLUX2_MASKPOOL=1` (opt-in; dense by default), `FLUX2_MASKPOOL_THRESH=0.75`, `FLUX2_MASKPOOL_DIL=1`, `FLUX2_MASKPOOL_MIN_SAVINGS=0.15` (`(dropped - 1) / total`).

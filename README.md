@@ -188,20 +188,20 @@ Speedups on NVIDIA CUDA closely match AMD BC-250 Vulkan (raw metrics: [results/n
 
 ## Prebuilt Binaries (GitHub Releases)
 
-Skip compiling `stable-diffusion.cpp` from source — download prebuilt `sd-cli` & `sd-server` binaries with both `RD_FLOW_MASKPOOL=1` and `QWEN_MASKPOOL=1` baked in from [**Releases (`v0.1.0`)**](https://github.com/ultimopl/maskpool-diff/releases/tag/v0.1.0):
+Skip compiling `stable-diffusion.cpp` from source — download prebuilt `sd-cli` & `sd-server` binaries with `RD_FLOW_MASKPOOL=1`, `QWEN_MASKPOOL=1`, and experimental `FLUX2_MASKPOOL=1` baked in from [**Releases (`v0.1.1`)**](https://github.com/ultimopl/maskpool-diff/releases/tag/v0.1.1):
 
 | Backend | Archive | Notes |
 |---|---|---|
-| **Linux x86_64 Vulkan** | [`maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz) | Includes `sd-cli` + `sd-server` (requires `libvulkan.so.1`; verify with [`SHA256SUMS-vulkan.txt`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/SHA256SUMS-vulkan.txt)) |
-| **Linux x86_64 CUDA** | [`maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz) | Includes `sd-cli` + `sd-server` built with CUDA 12.6 for SM `75;80;86;89;90` (T4, A100, RTX 30/40, H100; verify with [`SHA256SUMS-cuda.txt`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/SHA256SUMS-cuda.txt)). On CUDA 13 hosts without `libcudart.so.12`, install `nvidia-cuda-runtime-cu12 nvidia-cublas-cu12` via pip. |
+| **Linux x86_64 Vulkan** | [`maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.1/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz) | Includes `sd-cli` + `sd-server` + bundled `licenses/` (requires `libvulkan.so.1`; verify with [`SHA256SUMS-vulkan.txt`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.1/SHA256SUMS-vulkan.txt)) |
+| **Linux x86_64 CUDA** | [`maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.1/maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz) | Includes `sd-cli` + `sd-server` + bundled `licenses/` built with CUDA 12.6 for SM `75;80;86;89;90` (T4, A100, RTX 30/40, H100; verify with [`SHA256SUMS-cuda.txt`](https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.1/SHA256SUMS-cuda.txt)). On CUDA 13 hosts without `libcudart.so.12`, install `nvidia-cuda-runtime-cu12 nvidia-cublas-cu12` via pip. |
 
 ```bash
 # Vulkan (AMD / Intel / NVIDIA)
-curl -LO https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz
+curl -LO https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.1/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz
 tar -xzf maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz
 
 # CUDA (NVIDIA T4 / L4 / RTX 30xx-40xx / A100 / H100)
-curl -LO https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.0/maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz
+curl -LO https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.1/maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz
 tar -xzf maskpool-diff-sd-cpp-linux-x64-cuda.tar.gz
 
 RD_FLOW_MASKPOOL=1 ./sd-cli --model rd-flow-64-f32.gguf --llm qwen3-vl-4b-l27-q8_0.gguf -p "pixel art knight, transparent background" -o out.png
@@ -257,10 +257,37 @@ ln -s /path/to/maskpool-diff/comfyui_maskpool /path/to/ComfyUI/custom_nodes/comf
 
 Then import [examples/comfyui_maskpool_workflow.json](examples/comfyui_maskpool_workflow.json) or add the nodes directly:
 
-- **`Apply MaskPool-Diff` (`MaskPoolPatch`)**: wraps a local RD-Flow model in a branch-isolated proxy (unpatched branches remain untouched) with `bw_model` defaulting to **`none`** (zero-training Auto-Silhouette; optional `MicroSilhouettePredictor` `.pt` checkpoints discovered from `models/maskpool/` or `checkpoints/`), optional `manual_mask` (ComfyUI MaskEditor, single-dilated by default), and a `show_mask` inline preview toggle.
+- **`Apply MaskPool-Diff` (`MaskPoolPatch`)**: wraps a local RD-Flow model in a branch-isolated proxy (unpatched branches remain untouched) with `bw_model` defaulting to **`none`** (zero-training Auto-Silhouette; optional `MicroSilhouettePredictor` `.pt` checkpoints discovered from `models/maskpool/` or `checkpoints/`), optional `manual_mask` (ComfyUI MaskEditor, single-dilated by default), opt-in same-seed mask reuse (`reuse_seed_mask`, `seed`, `cache_extra_dilation`, `workflow_id`, scoped by model/workflow/resolution/mask settings and checked at generation start), and a `show_mask` inline preview toggle.
 - **`Inspect MaskPool Mask` (`MaskPoolInspectMask`)**: optional post-sample node displaying the exact B/W mask used or generated (`bw_mask`, `overlay`, or `side_by_side`), plus a ComfyUI `MASK` output and token-savings `stats`.
 - **`Predict B/W Silhouette` (`MaskPoolPredictMask`)**: `<1 ms` pre-sampling silhouette predictor for previewing or hand-editing a B/W mask before running the sampler.
-- **`MaskPool Remote Generate (BC250 / Colab)` (`MaskPoolRemoteGenerate`)**: choose `server_preset` (`local` → `http://127.0.0.1:1234`, `bc250` → `http://bc250:1234`, or `colab_custom` with an explicit `http://`/`https://` `server_url` and optional `api_key`). Supports both `/sdapi/v1/txt2img` and `/v1/images/generations` (`sd_cpp_extra_args`) and labels locally extracted masks as preview estimates unless the server returns telemetry.
+- **`MaskPool Remote Generate (BC250 / Colab)` (`MaskPoolRemoteGenerate`)**: choose `server_preset` (`local` → `http://127.0.0.1:1234`, `bc250` → `http://bc250:1234`, or `colab_custom` with an explicit `http://`/`https://` `server_url` and optional `api_key`). Supports both `/sdapi/v1/txt2img` and `/v1/images/generations` (`sd_cpp_extra_args`) and distinguishes unavailable/null server telemetry from explicit `0.0%` savings.
+
+### Same-Seed Mask Caching (`SeedMaskCache`, opt-in)
+
+When re-generating with the **same seed** (for example, adjusting CFG, step count, or tweaking colors/materials on a locked seed), reusing the `16×16` silhouette mask from Run 1 skips all dense warmup steps (`4-10-2` → `0-14-2`):
+
+```python
+from maskpool_diff import MaskPool, MaskPoolConfig, SeedMaskCache, make_seed_cache_key
+
+cache = SeedMaskCache(max_entries=128)
+key = make_seed_cache_key(seed=42, width=64, height=64, prompt="a golden fantasy broadsword")
+cfg = MaskPoolConfig(mode="auto", steps=16, warmup_steps=4, tail_steps=2, mask_cache=cache, cache_key=key)
+
+with MaskPool(pipe.model, cfg) as run1:  # cache miss: warmup=4, caches valid mask16
+    img1 = pipe("a golden fantasy broadsword", n=1, seed=42, transparent=True, steps=16)[0]
+
+with MaskPool(pipe.model, cfg) as run2:  # cache hit: first_sparse_step=1 (0-14-2)
+    img2 = pipe("a golden fantasy broadsword", n=1, seed=42, transparent=True, steps=16)[0]
+```
+
+> **Note:** `make_seed_cache_key(..., strict_prompt=True)` (default) only reuses masks for identical prompts. Set `strict_prompt=False` (or `reuse_seed_mask=True` in ComfyUI) for deliberate same-seed color/lighting edits; changing the subject, pose, or composition can move foreground outside the cached silhouette (add `cache_dilation=1` or disable reuse in that case).
+
+Measured on AMD BC-250 (`rd-flow-64`, 16 steps, CPU, seed 42):
+
+| Sprite | Active Tokens | Token Savings | Dense (`16` dense) | Run 1 — Auto (`4-10-2`) | Run 2 — Cached (`0-14-2`) | Wall-Clock Speedup (vs. Dense / vs. Run 1) | Alpha Recall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Golden Sword** | 74 / 256 | 71.1% | 21.66 s | 14.20 s (1.52×) | **11.23 s** | **1.93×** (**+20.9%** faster) | 0.984 |
+| **Armored Knight** | 169 / 256 | 34.0% | 21.87 s | 18.25 s (1.20×) | **16.70 s** | **1.31×** (**+8.5%** faster) | 0.962 |
 
 ### CLI Benchmark (`experiments/rdflow_sparse_bench.py`)
 
@@ -356,6 +383,9 @@ MaskPool-Diff is a **sparsity-dependent** optimization, not a universal speedup:
 - [x] Port Pooled Sparse Core to `sd-cpp-rdflow` (`ggml-vulkan` C++)
 - [x] Port Known-Background Token Pooling to `Qwen-Image-Edit` 60-layer MMDiT in `stable-diffusion.cpp`
 - [x] Optional Stage-1 micro B/W silhouette predictor (`16×16` binary mask in `<5 ms`) & direct B/W mask input (`silhouette_net.py`)
+- [x] Experimental `FLUX.2` / `FLUX.2-klein-4B` MaskPool-Diff patch (`FLUX2_MASKPOOL=1`) with native C++17 regression tests
+- [x] Interactive ComfyUI custom nodes (`comfyui_maskpool/`) with local RD-Flow and remote BC-250/Colab `sd-server` support
+- [x] Opt-in same-seed mask caching (`SeedMaskCache`) to skip dense warmup steps on re-runs
 
 ## License & Third-Party Notices
 
