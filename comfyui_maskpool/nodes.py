@@ -56,9 +56,18 @@ def clear_seed_mask_cache() -> None:
 class _MaskPoolModelProxy:
     """Branch-local model proxy that overrides forward() without mutating the shared model."""
 
-    def __init__(self, wrapped: Any, sparse_forward: Any):
+    def __init__(self, wrapped: Any, sparse_forward: Any, state: dict[str, Any] | None = None):
         object.__setattr__(self, "_wrapped", wrapped)
         object.__setattr__(self, "_sparse_forward", sparse_forward)
+        object.__setattr__(self, "_maskpool_state", state)
+
+    def begin_generation(self, seed: int | None = None) -> None:
+        st = object.__getattribute__(self, "_maskpool_state")
+        if isinstance(st, dict):
+            if seed is not None and callable(st.get("set_seed")):
+                st["set_seed"](seed)
+            if callable(st.get("begin_generation")):
+                st["begin_generation"]()
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         return object.__getattribute__(self, "_sparse_forward")(*args, **kwargs)
@@ -169,6 +178,7 @@ class MaskPoolPatch:
                 "reuse_seed_mask": ("BOOLEAN", {"default": False}),
                 "seed": ("INT", {"default": -1, "min": -1, "max": 0xFFFFFFFFFFFFFFFF}),
                 "cache_extra_dilation": ("INT", {"default": 0, "min": 0, "max": 2}),
+                "workflow_id": ("STRING", {"default": "default"}),
             },
         }
 
@@ -191,6 +201,7 @@ class MaskPoolPatch:
         reuse_seed_mask: bool = False,
         seed: int = -1,
         cache_extra_dilation: int = 0,
+        workflow_id: str = "default",
     ) -> dict[str, Any] | tuple[Any, dict[str, Any], torch.Tensor]:
         predictor: MicroSilhouettePredictor | None = None
         pred_meta: dict[str, Any] = {}
@@ -198,33 +209,69 @@ class MaskPoolPatch:
         init_mask = None
         init_mask_source = "bw_mask"
         on_mask_ready = None
+        mask_lookup = None
         cache_hit = False
+
+        # Isolate the patched branch without mutating the shared underlying model's forward().
+        is_wrapper = hasattr(model, "model")
+        orig_target = getattr(model, "model", model)
+        patched_model = model.clone() if hasattr(model, "clone") else copy.copy(model)
+        target = getattr(patched_model, "model", patched_model)
 
         # Avoid double-dilating masks that arrive from MaskPoolPredictMask or MaskEditor
         # unless the user explicitly enables dilate_manual_mask.
         eff_dilation = dilation if (manual_mask is None or dilate_manual_mask) else 0
+        seed_holder = [int(seed)]
+        model_id = f"{type(orig_target).__qualname__}:{id(orig_target)}"
+        res_dim = int(getattr(orig_target, "n0", 64))
+
+        def _current_cache_key() -> tuple[Any, ...] | None:
+            cur_seed = seed_holder[0]
+            if not reuse_seed_mask or cur_seed < 0:
+                return None
+            src_kind = "predicted_bw" if (bw_model and bw_model != "none") else "auto"
+            return make_seed_cache_key(
+                cur_seed,
+                width=res_dim,
+                height=res_dim,
+                strict_prompt=False,
+                workflow_id=workflow_id or "default",
+                model_id=model_id,
+                mask_source=src_kind,
+                bw_model=bw_model or "none",
+                thresh=thresh,
+                dilation=eff_dilation,
+            )
 
         if manual_mask is not None:
             init_mask = manual_mask
             pre_mask16 = load_bw_mask16(manual_mask, thresh=0.5, dilation=eff_dilation)
         else:
-            if reuse_seed_mask and seed >= 0:
-                cache_key = make_seed_cache_key(seed, strict_prompt=False)
-                cached_mask = _SEED_MASK_CACHE.get(cache_key)
-                if cached_mask is not None:
-                    init_mask = cached_mask
-                    init_mask_source = "seed_cache"
-                    eff_dilation = max(0, int(cache_extra_dilation))
-                    pre_mask16 = load_bw_mask16(cached_mask, thresh=0.5, dilation=eff_dilation)
-                    cache_hit = True
-                else:
-                    on_mask_ready = lambda m, k=cache_key: _SEED_MASK_CACHE.put(k, m)
+            if reuse_seed_mask:
+                def _lookup() -> torch.Tensor | None:
+                    k = _current_cache_key()
+                    return _SEED_MASK_CACHE.get(k) if k is not None else None
 
-            if init_mask is None and bw_model and bw_model != "none":
+                def _store(mask16: torch.Tensor) -> None:
+                    k = _current_cache_key()
+                    if k is not None:
+                        _SEED_MASK_CACHE.put(k, mask16)
+
+                mask_lookup = _lookup
+                on_mask_ready = _store
+                cached_preview = _lookup()
+                if cached_preview is not None:
+                    pre_mask16 = load_bw_mask16(
+                        cached_preview, thresh=0.5, dilation=max(0, int(cache_extra_dilation))
+                    )
+                    cache_hit = True
+
+            if bw_model and bw_model != "none":
                 predictor, pred_meta = _load_predictor_with_meta(bw_model)
-                pooled = _extract_pooled_text_from_conditioning(conditioning)
-                if pooled is not None and predictor is not None and pooled.shape[-1] == predictor.text_dim:
-                    pre_mask16 = predictor.predict_mask16(pooled, thresh=thresh, dilation=eff_dilation)
+                if pre_mask16 is None:
+                    pooled = _extract_pooled_text_from_conditioning(conditioning)
+                    if pooled is not None and predictor is not None and pooled.shape[-1] == predictor.text_dim:
+                        pre_mask16 = predictor.predict_mask16(pooled, thresh=thresh, dilation=eff_dilation)
 
         mode = "bw" if init_mask is not None else ("predict" if predictor is not None else "auto")
         cfg = MaskPoolConfig(
@@ -242,11 +289,6 @@ class MaskPoolPatch:
             min_savings=min_savings,
         )
 
-        # Isolate the patched branch without mutating the shared underlying model's forward().
-        is_wrapper = hasattr(model, "model")
-        patched_model = model.clone() if hasattr(model, "clone") else copy.copy(model)
-        target = getattr(patched_model, "model", patched_model)
-
         if _is_rdflow_compatible(target):
             try:
                 sparse_fwd, state = make_auto_sparse_forward(
@@ -261,20 +303,23 @@ class MaskPoolPatch:
                     layer_end=cfg.layer_end,
                     sparse_windows=cfg.sparse_windows,
                     init_mask=cfg.init_mask,
-                    init_mask_source=init_mask_source,
                     silhouette_predictor=cfg.silhouette_predictor,
                     predictor_thresh=cfg.predictor_thresh,
                     min_savings=cfg.min_savings,
+                    init_mask_source=init_mask_source,
                     on_mask_ready=on_mask_ready,
+                    mask_lookup=mask_lookup,
+                    cache_dilation=max(0, int(cache_extra_dilation)),
                 )
-                proxy = _MaskPoolModelProxy(target, sparse_fwd)
+                state["set_seed"] = lambda new_seed: seed_holder.__setitem__(0, int(new_seed))
+                proxy = _MaskPoolModelProxy(target, sparse_fwd, state=state)
                 if is_wrapper:
                     patched_model.model = proxy
                 else:
                     patched_model = proxy
             except ModuleNotFoundError as exc:
                 state = {
-                    "mask_source": init_mask_source if init_mask is not None else ("predicted_bw" if predictor else "auto"),
+                    "mask_source": "seed_cache" if cache_hit else (init_mask_source if init_mask is not None else ("predicted_bw" if predictor else "auto")),
                     "mask16": pre_mask16,
                     "total_tokens": 256,
                     "first_sparse_step": None,
@@ -282,7 +327,7 @@ class MaskPoolPatch:
                 }
         else:
             state = {
-                "mask_source": init_mask_source if init_mask is not None else ("predicted_bw" if predictor else "auto"),
+                "mask_source": "seed_cache" if cache_hit else (init_mask_source if init_mask is not None else ("predicted_bw" if predictor else "auto")),
                 "mask16": pre_mask16,
                 "total_tokens": 256,
                 "first_sparse_step": None,
@@ -545,11 +590,13 @@ class MaskPoolRemoteGenerate:
 
         telemetry = body.get("maskpool") if isinstance(body, dict) else None
         if isinstance(telemetry, dict) and "active_tokens" in telemetry and "total_tokens" in telemetry:
+            raw_savings = telemetry.get("savings_pct")
+            savings_str = "unavailable" if raw_savings is None else f"{float(raw_savings):.1f}%"
             stats = (
                 f"server={host_label} | api={backend_api} | "
                 f"active={telemetry['active_tokens']}/{telemetry['total_tokens']} | "
                 f"first_sparse_step={telemetry.get('first_sparse_step')} | "
-                f"savings={telemetry.get('savings_pct', 0.0)}% | "
+                f"savings={savings_str} | "
                 f"preview_fg_estimate={fg_pct:.1f}%"
             )
         else:

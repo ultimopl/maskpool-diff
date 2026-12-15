@@ -227,3 +227,35 @@ def test_maskpool_reuses_cached_mask_for_same_seed_and_skips_warmup(toy_env):
             model.forward(**inputs)
     assert p_bad.stats.fallback_reason == "full_mask"
     assert bad_key not in cache
+
+
+def test_make_auto_sparse_forward_preserves_positional_api_compatibility(toy_env):
+    from maskpool_diff import MicroSilhouettePredictor, make_auto_sparse_forward
+
+    model, orig, inputs = toy_env
+    pred = MicroSilhouettePredictor(text_dim=4, hidden_dim=8)
+    with torch.no_grad():
+        pred.net[-1].weight.zero_()
+        pred.net[-1].bias.fill_(-5.0)
+        # Turn on a 6x6 center block (36 tokens) so predictor produces a valid sparse mask
+        bias_2d = pred.net[-1].bias.view(16, 16)
+        bias_2d[5:11, 5:11] = 5.0
+
+    pos_state: dict = {}
+    kw_state: dict = {}
+    fwd_pos, returned_pos = make_auto_sparse_forward(
+        model, orig, 4, 0, 0, 0, 4, -0.6, 0, True, None, pred, 0.5, 0.0, pos_state
+    )
+    fwd_kw, returned_kw = make_auto_sparse_forward(
+        model, orig, steps=4, warmup_steps=0, tail_steps=0, layer_start=0, layer_end=4,
+        alpha_thresh=-0.6, dilation=0, sparse_windows=True, init_mask=None,
+        silhouette_predictor=pred, predictor_thresh=0.5, min_savings=0.0, state=kw_state,
+    )
+    assert returned_pos is pos_state
+    assert returned_kw is kw_state
+
+    fwd_pos(**inputs)
+    fwd_kw(**inputs)
+    assert pos_state["mask_source"] == "predicted_bw"
+    assert kw_state["mask_source"] == "predicted_bw"
+    assert torch.equal(pos_state["mask16"], kw_state["mask16"])

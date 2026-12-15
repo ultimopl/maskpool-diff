@@ -484,3 +484,212 @@ def test_comfyui_patch_reuses_same_seed_mask_and_skips_warmup(monkeypatch):
         assert state_3["first_sparse_step"] == 3
     finally:
         clear_seed_mask_cache()
+
+
+def test_repeated_zero_timesteps_counted_as_single_warmup_step(monkeypatch):
+    _install_stub_rdflow(monkeypatch)
+    model, _, dense_calls = _make_stub_rdflow_model()
+    patch = MaskPoolPatch()
+    patched, state, _ = patch.apply(
+        model=model, bw_model="none", steps=4, warmup_steps=1, tail_steps=0,
+        dilation=0, show_mask=False,
+    )
+    seq = [0.0, 0.0, 0.25, 0.25, 0.50, 0.50, 0.75, 0.75]
+    for t_val in seq:
+        patched(**_sample_inputs(t_val, fg_box=(16, 32, 16, 32)))
+    assert dense_calls[0] == 2  # both t=0.0 evals stayed dense
+    assert state["step"] == 4
+    assert state["evals"] == 8
+    assert state["first_sparse_step"] == 2
+    assert state["mask16"] is not None
+    assert int(state["mask16"].sum()) == 16
+
+
+def test_consecutive_one_step_generations_isolated_via_begin_generation(monkeypatch):
+    _install_stub_rdflow(monkeypatch)
+    model, _, _ = _make_stub_rdflow_model()
+    patch = MaskPoolPatch()
+    patched, state, _ = patch.apply(
+        model=model, bw_model="none", steps=1, warmup_steps=0, tail_steps=0,
+        dilation=0, show_mask=False,
+    )
+
+    # Run 1: 16 foreground tokens at t=0.5 (preserved after completion for inspection)
+    patched(**_sample_inputs(0.5, fg_box=(16, 32, 16, 32)))
+    assert state["evals"] == 1
+    assert int(state["mask16"].sum()) == 16
+
+    # Run 2: explicit generation start -> fresh 36-token mask matching a fresh runner
+    patched.begin_generation()
+    patched(**_sample_inputs(0.5, fg_box=(16, 40, 16, 40)))
+    assert state["evals"] == 1
+    mask_run2 = state["mask16"].clone()
+    assert int(mask_run2.sum()) == 36
+
+    fresh_model, _, _ = _make_stub_rdflow_model()
+    fresh_patched, fresh_state, _ = patch.apply(
+        model=fresh_model, bw_model="none", steps=1, warmup_steps=0, tail_steps=0,
+        dilation=0, show_mask=False,
+    )
+    fresh_patched(**_sample_inputs(0.5, fg_box=(16, 40, 16, 40)))
+    assert torch.equal(mask_run2, fresh_state["mask16"])
+
+    # Two CFG evals at t=0.5 within a single generation share one mask
+    patched.begin_generation()
+    patched(**_sample_inputs(0.5, fg_box=(16, 32, 16, 32)))
+    patched(**_sample_inputs(0.5, fg_box=(16, 40, 16, 40)))
+    assert state["step"] == 1
+    assert state["evals"] == 2
+    assert int(state["mask16"].sum()) == 16
+
+
+def test_reused_patched_model_hits_seed_cache_on_second_run_and_resets_on_seed_change(monkeypatch):
+    clear_seed_mask_cache()
+    _install_stub_rdflow(monkeypatch)
+    try:
+        model, _, _ = _make_stub_rdflow_model()
+        ts = [0.0, 0.2, 0.4, 0.6, 0.8, 0.95]
+        patch = MaskPoolPatch()
+
+        patched, state, _ = patch.apply(
+            model=model, bw_model="none", steps=6, warmup_steps=2, tail_steps=1,
+            dilation=1, show_mask=False, reuse_seed_mask=True, seed=42, workflow_id="wf_a",
+        )
+
+        # Run 1 on single patched model: miss -> warmup=2 -> first sparse step 3
+        for t_val in ts:
+            patched(**_sample_inputs(t_val, fg_box=(20, 44, 20, 44)))
+        assert state["cache_hit"] is False
+        assert state["mask_source"] == "auto"
+        assert state["first_sparse_step"] == 3
+
+        # Run 2 on the SAME patched model (no re-apply): hit -> first sparse step 1
+        for t_val in ts:
+            patched(**_sample_inputs(t_val, fg_box=(20, 44, 20, 44)))
+        assert state["cache_hit"] is True
+        assert state["mask_source"] == "seed_cache"
+        assert state["first_sparse_step"] == 1
+        assert state["sparse_steps"] == 5
+
+        # Changing seed restores warmup
+        patched.begin_generation(seed=99)
+        for t_val in ts:
+            patched(**_sample_inputs(t_val, fg_box=(20, 44, 20, 44)))
+        assert state["cache_hit"] is False
+        assert state["first_sparse_step"] == 3
+
+        # Clearing cache restores warmup for seed 42
+        clear_seed_mask_cache()
+        patched.begin_generation(seed=42)
+        for t_val in ts:
+            patched(**_sample_inputs(t_val, fg_box=(20, 44, 20, 44)))
+        assert state["cache_hit"] is False
+        assert state["first_sparse_step"] == 3
+    finally:
+        clear_seed_mask_cache()
+
+
+def test_seed_cache_isolates_models_workflows_and_settings(monkeypatch):
+    clear_seed_mask_cache()
+    _install_stub_rdflow(monkeypatch)
+    try:
+        model_a, _, _ = _make_stub_rdflow_model()
+        model_b, _, _ = _make_stub_rdflow_model()
+        ts = [0.0, 0.25, 0.50, 0.75]
+        patch = MaskPoolPatch()
+
+        # Populate cache for model_a, wf_1, thresh=0.5, dilation=1
+        p_a, st_a, _ = patch.apply(
+            model=model_a, bw_model="none", steps=4, warmup_steps=1, tail_steps=0,
+            dilation=1, thresh=0.5, show_mask=False, reuse_seed_mask=True, seed=42, workflow_id="wf_1",
+        )
+        for t_val in ts:
+            p_a(**_sample_inputs(t_val, fg_box=(20, 44, 20, 44)))
+        assert st_a["first_sparse_step"] == 2
+
+        # Different model -> miss
+        _, st_b, _ = patch.apply(
+            model=model_b, bw_model="none", steps=4, warmup_steps=1, tail_steps=0,
+            dilation=1, thresh=0.5, show_mask=False, reuse_seed_mask=True, seed=42, workflow_id="wf_1",
+        )
+        assert st_b["cache_hit"] is False
+
+        # Different workflow -> miss
+        _, st_wf, _ = patch.apply(
+            model=model_a, bw_model="none", steps=4, warmup_steps=1, tail_steps=0,
+            dilation=1, thresh=0.5, show_mask=False, reuse_seed_mask=True, seed=42, workflow_id="wf_2",
+        )
+        assert st_wf["cache_hit"] is False
+
+        # Different dilation -> miss
+        _, st_dil, _ = patch.apply(
+            model=model_a, bw_model="none", steps=4, warmup_steps=1, tail_steps=0,
+            dilation=2, thresh=0.5, show_mask=False, reuse_seed_mask=True, seed=42, workflow_id="wf_1",
+        )
+        assert st_dil["cache_hit"] is False
+
+        # Identical model/workflow/settings (intentional prompt edit on same seed) -> hit
+        _, st_hit, _ = patch.apply(
+            model=model_a, bw_model="none", steps=4, warmup_steps=1, tail_steps=0,
+            dilation=1, thresh=0.5, show_mask=False, reuse_seed_mask=True, seed=42, workflow_id="wf_1",
+        )
+        assert st_hit["cache_hit"] is True
+    finally:
+        clear_seed_mask_cache()
+
+
+def test_remote_telemetry_distinguishes_missing_null_zero_and_positive():
+    sprite = Image.new("RGB", (32, 32), (255, 255, 255))
+    buf = io.BytesIO()
+    sprite.save(buf, format="PNG")
+    sprite_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    cases = [
+        ({}, "server_telemetry=unavailable"),
+        ({"maskpool": {"active_tokens": 120, "total_tokens": 256, "first_sparse_step": 3}}, "savings=unavailable"),
+        ({"maskpool": {"active_tokens": 120, "total_tokens": 256, "first_sparse_step": 3, "savings_pct": None}}, "savings=unavailable"),
+        ({"maskpool": {"active_tokens": 256, "total_tokens": 256, "first_sparse_step": None, "savings_pct": 0.0}}, "savings=0.0%"),
+        ({"maskpool": {"active_tokens": 100, "total_tokens": 256, "first_sparse_step": 2, "savings_pct": 60.5}}, "savings=60.5%"),
+    ]
+    idx = [0]
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            extra = cases[idx[0]][0]
+            idx[0] += 1
+            payload = {"images": [sprite_b64], **extra}
+            resp = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        node = MaskPoolRemoteGenerate()
+        for _, expected_substr in cases:
+            _, _, _, stats = node.generate(
+                server_preset="colab_custom",
+                server_url=f"http://127.0.0.1:{port}",
+                backend_api="sd_server_txt2img",
+                prompt="test",
+                width=32,
+                height=32,
+                steps=4,
+                cfg_scale=1.0,
+                seed=1,
+                show_mask=False,
+            )
+            assert expected_substr in stats
+    finally:
+        server.shutdown()
+        server.server_close()

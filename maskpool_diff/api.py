@@ -22,17 +22,38 @@ def make_seed_cache_key(
     prompt: str | None = None,
     *,
     strict_prompt: bool = True,
+    workflow_id: str | None = None,
+    model_id: str | None = None,
+    mask_source: str | None = None,
+    bw_model: str | None = None,
+    thresh: float | None = None,
+    dilation: int | None = None,
 ) -> tuple[Any, ...]:
     """Build a hashable key for SeedMaskCache.
 
     With ``strict_prompt=True`` (default), includes normalized prompt text so only
-    identical prompts reuse the cached mask. With ``strict_prompt=False``, keys only
-    on ``(seed, width, height)`` for iterative prompt tweaking on a locked seed.
+    identical prompts reuse the cached mask. With ``strict_prompt=False``, omits the
+    prompt for deliberate same-seed prompt editing (note: changing the subject, pose,
+    or composition can move foreground outside the cached silhouette).
+
+    Optional scope fields (``workflow_id``, ``model_id``, ``mask_source``,
+    ``bw_model``, ``thresh``, ``dilation``) isolate entries across unrelated models,
+    workflows, or mask-building settings.
     """
+    base: list[Any] = [int(seed), int(width), int(height)]
     if strict_prompt and prompt is not None:
-        norm_prompt = " ".join(prompt.strip().split())
-        return (int(seed), int(width), int(height), norm_prompt)
-    return (int(seed), int(width), int(height))
+        base.append(" ".join(prompt.strip().split()))
+    scope_fields = (
+        ("workflow_id", workflow_id),
+        ("model_id", model_id),
+        ("mask_source", mask_source),
+        ("bw_model", bw_model),
+        ("thresh", round(float(thresh), 4) if thresh is not None else None),
+        ("dilation", int(dilation) if dilation is not None else None),
+    )
+    if any(v is not None for _, v in scope_fields):
+        base.extend(v for _, v in scope_fields)
+    return tuple(base)
 
 
 class SeedMaskCache:
@@ -161,25 +182,17 @@ class MaskPool:
         cfg = self.config
         self._orig_forward = self.model.forward
 
-        cached_mask = None
         use_cache = cfg.mask_cache is not None and cfg.cache_key is not None and cfg.mode != "bw"
-        if use_cache:
-            cached_mask = cfg.mask_cache.get(cfg.cache_key)
-
-        if cached_mask is not None:
-            init_mask = cached_mask
-            init_mask_source = "seed_cache"
-            eff_dilation = cfg.cache_dilation
-            on_mask_ready = None
-        else:
-            init_mask = cfg.init_mask if cfg.mode == "bw" else None
-            init_mask_source = "bw_mask"
-            eff_dilation = cfg.dilation
-            on_mask_ready = (
-                (lambda m: cfg.mask_cache.put(cfg.cache_key, m))
-                if use_cache and cfg.mask_cache is not None and cfg.cache_key is not None
-                else None
-            )
+        mask_lookup = (
+            (lambda: cfg.mask_cache.get(cfg.cache_key))
+            if use_cache and cfg.mask_cache is not None and cfg.cache_key is not None
+            else None
+        )
+        on_mask_ready = (
+            (lambda m: cfg.mask_cache.put(cfg.cache_key, m))
+            if use_cache and cfg.mask_cache is not None and cfg.cache_key is not None
+            else None
+        )
 
         sparse_fn, state = make_auto_sparse_forward(
             self.model,
@@ -190,14 +203,16 @@ class MaskPool:
             layer_start=cfg.layer_start,
             layer_end=cfg.layer_end,
             alpha_thresh=cfg.alpha_thresh,
-            dilation=eff_dilation,
+            dilation=cfg.dilation,
             sparse_windows=cfg.sparse_windows,
-            init_mask=init_mask,
-            init_mask_source=init_mask_source,
-            silhouette_predictor=cfg.silhouette_predictor if (cfg.mode == "predict" and cached_mask is None) else None,
+            init_mask=cfg.init_mask if cfg.mode == "bw" else None,
+            silhouette_predictor=cfg.silhouette_predictor if cfg.mode == "predict" else None,
             predictor_thresh=cfg.predictor_thresh,
             min_savings=cfg.min_savings,
+            init_mask_source="bw_mask",
             on_mask_ready=on_mask_ready,
+            mask_lookup=mask_lookup,
+            cache_dilation=cfg.cache_dilation,
         )
         self._state = state
         self.model.forward = sparse_fn

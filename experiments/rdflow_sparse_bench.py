@@ -102,21 +102,21 @@ def make_auto_sparse_forward(
     dilation=1,
     sparse_windows=True,
     init_mask=None,
-    init_mask_source="bw_mask",
     silhouette_predictor=None,
     predictor_thresh=0.5,
     min_savings=0.0,
-    on_mask_ready=None,
     state=None,
+    *,
+    init_mask_source="bw_mask",
+    on_mask_ready=None,
+    mask_lookup=None,
+    cache_dilation=0,
 ):
     from rdflow.layers import grid_xy, merge, split, rope_tables, timestep_embed
     from rdflow.model import CHANNELS
 
     if isinstance(silhouette_predictor, (str, os.PathLike)):
         silhouette_predictor = MicroSilhouettePredictor.load(silhouette_predictor)
-
-    has_step1_mask = init_mask is not None or silhouette_predictor is not None
-    eff_warmup = 0 if has_step1_mask else warmup_steps
 
     def _init_state_fields(target_state):
         target_state["step"] = 0
@@ -131,6 +131,10 @@ def make_auto_sparse_forward(
         target_state["mask_source"] = "auto"
         target_state["first_sparse_step"] = None
         target_state["fallback_reason"] = None
+        target_state["cache_hit"] = False
+        target_state["_run_init_mask"] = None
+        target_state["_run_init_mask_source"] = None
+        target_state["_run_dilation"] = None
         target_state["_prev_t"] = None
         target_state["_t_dir"] = 0
 
@@ -142,8 +146,18 @@ def make_auto_sparse_forward(
         state.setdefault("evals", 0)
         state.setdefault("sparse_steps", 0)
         state.setdefault("total_tokens", 256)
+        state.setdefault("keep_idx", None)
+        state.setdefault("drop_idx", None)
+        state.setdefault("mask16", None)
+        state.setdefault("mask32", None)
+        state.setdefault("mask64", None)
+        state.setdefault("mask_source", "auto")
         state.setdefault("first_sparse_step", None)
         state.setdefault("fallback_reason", None)
+        state.setdefault("cache_hit", False)
+        state.setdefault("_run_init_mask", None)
+        state.setdefault("_run_init_mask_source", None)
+        state.setdefault("_run_dilation", None)
         state.setdefault("_prev_t", None)
         state.setdefault("_t_dir", 0)
 
@@ -151,6 +165,7 @@ def make_auto_sparse_forward(
         _init_state_fields(state)
 
     state["reset"] = _reset_run
+    state["begin_generation"] = _reset_run
 
     def _set_mask16(mask16_dil, source_name):
         if mask16_dil.sum() < 16:
@@ -172,12 +187,12 @@ def make_auto_sparse_forward(
 
         # Automatically reset per-run state when a new sampling trajectory starts:
         # 1) timestep direction reverses (e.g. Run 2 restarts at t=0 after Run 1 ended at t=0.94), or
-        # 2) previous run already reached `steps` and a new step arrives.
-        same_nonzero_t = (
+        # 2) previous run already reached `steps` and a new logical step arrives.
+        # Repeated evaluations at the same timestep (including t=0.0 for CFG) belong to the same step.
+        same_t = (
             cur_t is not None
             and prev_t is not None
             and abs(cur_t - prev_t) <= 1e-5
-            and abs(cur_t) > 1e-7
         )
         if state["step"] > 0:
             reversed_t = (
@@ -186,21 +201,40 @@ def make_auto_sparse_forward(
                 and t_dir != 0
                 and (cur_t - prev_t) * t_dir < -1e-5
             )
-            finished_prev = state["step"] >= steps and not same_nonzero_t
+            finished_prev = state["step"] >= steps and not same_t
             if reversed_t or finished_prev:
                 _reset_run()
                 prev_t = None
                 t_dir = 0
-                same_nonzero_t = False
+                same_t = False
 
         if cur_t is not None and prev_t is not None and abs(cur_t - prev_t) > 1e-5 and t_dir == 0:
             state["_t_dir"] = 1 if cur_t > prev_t else -1
 
         state["evals"] = state.get("evals", 0) + 1
-        if not same_nonzero_t or state["step"] == 0:
+        if not same_t or state["step"] == 0:
             state["step"] += 1
         state["_prev_t"] = cur_t
         s = state["step"]
+
+        # At the start of each generation, check dynamic mask_lookup (e.g. SeedMaskCache)
+        # unless an explicit manual init_mask was supplied.
+        if s == 1 and state["evals"] == 1 and init_mask is None and mask_lookup is not None:
+            looked_up = mask_lookup()
+            if looked_up is not None:
+                state["_run_init_mask"] = looked_up
+                state["_run_init_mask_source"] = "seed_cache"
+                state["_run_dilation"] = max(0, int(cache_dilation))
+                state["cache_hit"] = True
+            else:
+                state["cache_hit"] = False
+
+        run_init_mask = init_mask if init_mask is not None else state.get("_run_init_mask")
+        run_mask_source = init_mask_source if init_mask is not None else (state.get("_run_init_mask_source") or "bw_mask")
+        run_dilation = dilation if (init_mask is not None or state.get("_run_init_mask") is None) else int(state.get("_run_dilation", 0))
+        has_step1_mask = run_init_mask is not None or silhouette_predictor is not None
+        eff_warmup = 0 if has_step1_mask else warmup_steps
+
         n_layers = len(self.core) if hasattr(self, "core") else None
         if n_layers is not None:
             ls = max(0, min(n_layers, int(layer_start)))
@@ -220,9 +254,9 @@ def make_auto_sparse_forward(
             return orig_forward(x_t, t, style, source, text, text_mask, pal=pal, attrs=attrs, sc=sc, bg=bg)
 
         if state["keep_idx"] is None:
-            if init_mask is not None:
-                m16 = load_bw_mask16(init_mask, thresh=0.5, dilation=dilation, device=x_t.device)
-                _set_mask16(m16, init_mask_source)
+            if run_init_mask is not None:
+                m16 = load_bw_mask16(run_init_mask, thresh=0.5, dilation=run_dilation, device=x_t.device)
+                _set_mask16(m16, run_mask_source)
             elif silhouette_predictor is not None:
                 dropped_p = ~text_mask.any(1)
                 t_clean = torch.where(dropped_p[:, None, None], torch.zeros_like(text), text)
@@ -260,7 +294,7 @@ def make_auto_sparse_forward(
         state["sparse_steps"] += 1
         if state.get("first_sparse_step") is None:
             state["first_sparse_step"] = s
-            if on_mask_ready is not None and state.get("mask16") is not None:
+            if on_mask_ready is not None and not state.get("cache_hit", False) and state.get("mask16") is not None:
                 on_mask_ready(state["mask16"])
 
         cfg = self.cfg
