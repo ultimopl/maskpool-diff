@@ -5,6 +5,8 @@
 
 **Zero-training background token pooling for Diffusion Transformers (DiT / Flow models).**
 
+> **In plain English:** Image generation models normally do the same heavy math on every pixel, even when most of the canvas is empty or a flat color. **MaskPool-Diff** makes the model skip redundant work on large blocks of same-color/transparent background pixels by grouping and calculating them all together as one shared block — speeding up generation with zero retraining.
+
 When generating sprites, characters, or isolated objects on transparent or solid backgrounds, Diffusion Transformers waste **40–75% of their compute** running global self-attention and MLP layers over empty background patches.
 
 **MaskPool-Diff** omits that wasted computation with **zero retraining**:

@@ -3,12 +3,69 @@
 from __future__ import annotations
 
 import time
+from collections import OrderedDict
+from collections.abc import Hashable
 from dataclasses import dataclass
 from typing import Any, Literal
+
+import torch
 
 from experiments.rdflow_sparse_bench import active_token_count, make_auto_sparse_forward
 
 MaskMode = Literal["auto", "bw", "predict"]
+
+
+def make_seed_cache_key(
+    seed: int,
+    width: int = 64,
+    height: int = 64,
+    prompt: str | None = None,
+    *,
+    strict_prompt: bool = True,
+) -> tuple[Any, ...]:
+    """Build a hashable key for SeedMaskCache.
+
+    With ``strict_prompt=True`` (default), includes normalized prompt text so only
+    identical prompts reuse the cached mask. With ``strict_prompt=False``, keys only
+    on ``(seed, width, height)`` for iterative prompt tweaking on a locked seed.
+    """
+    if strict_prompt and prompt is not None:
+        norm_prompt = " ".join(prompt.strip().split())
+        return (int(seed), int(width), int(height), norm_prompt)
+    return (int(seed), int(width), int(height))
+
+
+class SeedMaskCache:
+    """In-memory LRU cache of 16x16 boolean silhouette masks keyed by seed/resolution."""
+
+    def __init__(self, max_entries: int = 128) -> None:
+        if max_entries < 1:
+            raise ValueError(f"max_entries must be >= 1, got {max_entries}")
+        self.max_entries = int(max_entries)
+        self._store: OrderedDict[Hashable, torch.Tensor] = OrderedDict()
+
+    def get(self, key: Hashable) -> torch.Tensor | None:
+        mask = self._store.get(key)
+        if mask is None:
+            return None
+        self._store.move_to_end(key)
+        return mask.clone()
+
+    def put(self, key: Hashable, mask16: torch.Tensor) -> None:
+        val = mask16.detach().to(device="cpu", dtype=torch.bool).clone()
+        self._store[key] = val
+        self._store.move_to_end(key)
+        while len(self._store) > self.max_entries:
+            self._store.popitem(last=False)
+
+    def clear(self) -> None:
+        self._store.clear()
+
+    def __len__(self) -> int:
+        return len(self._store)
+
+    def __contains__(self, key: Hashable) -> bool:
+        return key in self._store
 
 
 @dataclass
@@ -28,6 +85,9 @@ class MaskPoolConfig:
     init_mask: Any = None
     silhouette_predictor: Any = None
     predictor_thresh: float = 0.5
+    mask_cache: SeedMaskCache | None = None
+    cache_key: Hashable | None = None
+    cache_dilation: int = 0
 
     def __post_init__(self) -> None:
         self.validate()
@@ -47,6 +107,8 @@ class MaskPoolConfig:
             )
         if self.dilation < 0:
             raise ValueError(f"dilation must be >= 0, got {self.dilation}")
+        if self.cache_dilation < 0:
+            raise ValueError(f"cache_dilation must be >= 0, got {self.cache_dilation}")
         if not (0.0 <= self.min_savings < 1.0):
             raise ValueError(f"min_savings must be in [0.0, 1.0), got {self.min_savings}")
         if not (0.0 <= self.predictor_thresh <= 1.0):
@@ -98,6 +160,27 @@ class MaskPool:
             raise RuntimeError("MaskPool context is already active")
         cfg = self.config
         self._orig_forward = self.model.forward
+
+        cached_mask = None
+        use_cache = cfg.mask_cache is not None and cfg.cache_key is not None and cfg.mode != "bw"
+        if use_cache:
+            cached_mask = cfg.mask_cache.get(cfg.cache_key)
+
+        if cached_mask is not None:
+            init_mask = cached_mask
+            init_mask_source = "seed_cache"
+            eff_dilation = cfg.cache_dilation
+            on_mask_ready = None
+        else:
+            init_mask = cfg.init_mask if cfg.mode == "bw" else None
+            init_mask_source = "bw_mask"
+            eff_dilation = cfg.dilation
+            on_mask_ready = (
+                (lambda m: cfg.mask_cache.put(cfg.cache_key, m))
+                if use_cache and cfg.mask_cache is not None and cfg.cache_key is not None
+                else None
+            )
+
         sparse_fn, state = make_auto_sparse_forward(
             self.model,
             self._orig_forward,
@@ -107,12 +190,14 @@ class MaskPool:
             layer_start=cfg.layer_start,
             layer_end=cfg.layer_end,
             alpha_thresh=cfg.alpha_thresh,
-            dilation=cfg.dilation,
+            dilation=eff_dilation,
             sparse_windows=cfg.sparse_windows,
-            init_mask=cfg.init_mask if cfg.mode == "bw" else None,
-            silhouette_predictor=cfg.silhouette_predictor if cfg.mode == "predict" else None,
+            init_mask=init_mask,
+            init_mask_source=init_mask_source,
+            silhouette_predictor=cfg.silhouette_predictor if (cfg.mode == "predict" and cached_mask is None) else None,
             predictor_thresh=cfg.predictor_thresh,
             min_savings=cfg.min_savings,
+            on_mask_ready=on_mask_ready,
         )
         self._state = state
         self.model.forward = sparse_fn

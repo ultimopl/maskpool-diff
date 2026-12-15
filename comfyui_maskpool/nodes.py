@@ -21,7 +21,12 @@ from typing import Any
 import torch
 from PIL import Image
 
-from maskpool_diff import MaskPoolConfig, make_auto_sparse_forward
+from maskpool_diff import (
+    MaskPoolConfig,
+    SeedMaskCache,
+    make_auto_sparse_forward,
+    make_seed_cache_key,
+)
 from silhouette_net import MicroSilhouettePredictor, load_bw_mask16
 
 from .preview import (
@@ -39,6 +44,13 @@ SERVER_PRESETS: dict[str, str] = {
     "bc250": "http://bc250:1234",
     "colab_custom": "",
 }
+
+_SEED_MASK_CACHE = SeedMaskCache(max_entries=128)
+
+
+def clear_seed_mask_cache() -> None:
+    """Clear the module-level ComfyUI seed mask cache."""
+    _SEED_MASK_CACHE.clear()
 
 
 class _MaskPoolModelProxy:
@@ -154,6 +166,9 @@ class MaskPoolPatch:
                 "manual_mask": ("MASK",),
                 "dilate_manual_mask": ("BOOLEAN", {"default": False}),
                 "conditioning": ("CONDITIONING",),
+                "reuse_seed_mask": ("BOOLEAN", {"default": False}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 0xFFFFFFFFFFFFFFFF}),
+                "cache_extra_dilation": ("INT", {"default": 0, "min": 0, "max": 2}),
             },
         }
 
@@ -173,11 +188,17 @@ class MaskPoolPatch:
         manual_mask: torch.Tensor | None = None,
         dilate_manual_mask: bool = False,
         conditioning: Any = None,
+        reuse_seed_mask: bool = False,
+        seed: int = -1,
+        cache_extra_dilation: int = 0,
     ) -> dict[str, Any] | tuple[Any, dict[str, Any], torch.Tensor]:
         predictor: MicroSilhouettePredictor | None = None
         pred_meta: dict[str, Any] = {}
         pre_mask16: torch.Tensor | None = None
         init_mask = None
+        init_mask_source = "bw_mask"
+        on_mask_ready = None
+        cache_hit = False
 
         # Avoid double-dilating masks that arrive from MaskPoolPredictMask or MaskEditor
         # unless the user explicitly enables dilate_manual_mask.
@@ -186,11 +207,24 @@ class MaskPoolPatch:
         if manual_mask is not None:
             init_mask = manual_mask
             pre_mask16 = load_bw_mask16(manual_mask, thresh=0.5, dilation=eff_dilation)
-        elif bw_model and bw_model != "none":
-            predictor, pred_meta = _load_predictor_with_meta(bw_model)
-            pooled = _extract_pooled_text_from_conditioning(conditioning)
-            if pooled is not None and predictor is not None and pooled.shape[-1] == predictor.text_dim:
-                pre_mask16 = predictor.predict_mask16(pooled, thresh=thresh, dilation=eff_dilation)
+        else:
+            if reuse_seed_mask and seed >= 0:
+                cache_key = make_seed_cache_key(seed, strict_prompt=False)
+                cached_mask = _SEED_MASK_CACHE.get(cache_key)
+                if cached_mask is not None:
+                    init_mask = cached_mask
+                    init_mask_source = "seed_cache"
+                    eff_dilation = max(0, int(cache_extra_dilation))
+                    pre_mask16 = load_bw_mask16(cached_mask, thresh=0.5, dilation=eff_dilation)
+                    cache_hit = True
+                else:
+                    on_mask_ready = lambda m, k=cache_key: _SEED_MASK_CACHE.put(k, m)
+
+            if init_mask is None and bw_model and bw_model != "none":
+                predictor, pred_meta = _load_predictor_with_meta(bw_model)
+                pooled = _extract_pooled_text_from_conditioning(conditioning)
+                if pooled is not None and predictor is not None and pooled.shape[-1] == predictor.text_dim:
+                    pre_mask16 = predictor.predict_mask16(pooled, thresh=thresh, dilation=eff_dilation)
 
         mode = "bw" if init_mask is not None else ("predict" if predictor is not None else "auto")
         cfg = MaskPoolConfig(
@@ -227,9 +261,11 @@ class MaskPoolPatch:
                     layer_end=cfg.layer_end,
                     sparse_windows=cfg.sparse_windows,
                     init_mask=cfg.init_mask,
+                    init_mask_source=init_mask_source,
                     silhouette_predictor=cfg.silhouette_predictor,
                     predictor_thresh=cfg.predictor_thresh,
                     min_savings=cfg.min_savings,
+                    on_mask_ready=on_mask_ready,
                 )
                 proxy = _MaskPoolModelProxy(target, sparse_fwd)
                 if is_wrapper:
@@ -238,7 +274,7 @@ class MaskPoolPatch:
                     patched_model = proxy
             except ModuleNotFoundError as exc:
                 state = {
-                    "mask_source": "bw_mask" if manual_mask is not None else ("predicted_bw" if predictor else "auto"),
+                    "mask_source": init_mask_source if init_mask is not None else ("predicted_bw" if predictor else "auto"),
                     "mask16": pre_mask16,
                     "total_tokens": 256,
                     "first_sparse_step": None,
@@ -246,7 +282,7 @@ class MaskPoolPatch:
                 }
         else:
             state = {
-                "mask_source": "bw_mask" if manual_mask is not None else ("predicted_bw" if predictor else "auto"),
+                "mask_source": init_mask_source if init_mask is not None else ("predicted_bw" if predictor else "auto"),
                 "mask16": pre_mask16,
                 "total_tokens": 256,
                 "first_sparse_step": None,
@@ -254,6 +290,7 @@ class MaskPoolPatch:
             }
 
         state["bw_model"] = bw_model
+        state["cache_hit"] = cache_hit
         if pred_meta.get("rights"):
             rights = pred_meta["rights"]
             state["bw_model_rights"] = ", ".join(rights) if isinstance(rights, list) else str(rights)

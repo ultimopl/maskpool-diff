@@ -4,7 +4,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from maskpool_diff import MaskPool, MaskPoolConfig, format_bench_summary
+from maskpool_diff import (
+    MaskPool,
+    MaskPoolConfig,
+    SeedMaskCache,
+    format_bench_summary,
+    make_seed_cache_key,
+)
 
 
 @pytest.fixture
@@ -148,3 +154,76 @@ def test_fallback_reasons_recorded_accurately(toy_env):
             model.forward(**inputs)
     assert p_win.stats.fallback_reason == "no_sparse_window"
     assert p_win.stats.active_tokens == 256
+
+
+def test_seed_mask_cache_lru_and_keys():
+    k_strict_1 = make_seed_cache_key(42, 64, 64, "  red   knight ", strict_prompt=True)
+    k_strict_2 = make_seed_cache_key(42, 64, 64, "red knight", strict_prompt=True)
+    k_loose = make_seed_cache_key(42, 64, 64, "blue knight", strict_prompt=False)
+    assert k_strict_1 == k_strict_2
+    assert k_loose == (42, 64, 64)
+
+    cache = SeedMaskCache(max_entries=2)
+    m1 = torch.zeros(16, 16, dtype=torch.bool)
+    m1[4:8, 4:8] = True
+    cache.put("a", m1)
+    cache.put("b", torch.ones(16, 16, dtype=torch.bool))
+
+    # Mutating returned tensor does not corrupt cache; reading refreshes LRU order
+    got_a = cache.get("a")
+    assert got_a is not None
+    got_a.fill_(False)
+    assert int(cache.get("a").sum()) == 16
+
+    # Adding "c" evicts least-recently-used ("b"), keeping "a"
+    cache.put("c", m1)
+    assert "a" in cache
+    assert "c" in cache
+    assert "b" not in cache
+
+
+def test_maskpool_reuses_cached_mask_for_same_seed_and_skips_warmup(toy_env):
+    model, orig, inputs = toy_env
+    cache = SeedMaskCache()
+    key = make_seed_cache_key(seed=42, width=64, height=64, prompt="pixel knight")
+
+    # Run 1 (cache miss): 2 warmup dense + 3 sparse + 1 tail dense
+    cfg1 = MaskPoolConfig(
+        mode="auto", steps=6, warmup_steps=2, tail_steps=1, dilation=1,
+        mask_cache=cache, cache_key=key,
+    )
+    with MaskPool(model, cfg1) as p1:
+        for _ in range(6):
+            model.forward(**inputs)
+    assert p1.stats.mask_source == "auto"
+    assert p1.stats.first_sparse_step == 3
+    assert p1.stats.sparse_steps == 3
+    assert key in cache
+
+    # Run 2 (cache hit): skips warmup completely -> 5 sparse + 1 tail dense
+    orig.reset_mock()
+    cfg2 = MaskPoolConfig(
+        mode="auto", steps=6, warmup_steps=2, tail_steps=1, dilation=1,
+        mask_cache=cache, cache_key=key,
+    )
+    with MaskPool(model, cfg2) as p2:
+        for _ in range(6):
+            model.forward(**inputs)
+    assert p2.stats.mask_source == "seed_cache"
+    assert p2.stats.first_sparse_step == 1
+    assert p2.stats.sparse_steps == 5
+    assert orig.call_count == 1  # only the 1 tail dense step
+
+    # Dense fallback must NOT poison the cache
+    orig.reset_mock()
+    inputs["sc"].fill_(1.0)  # full foreground -> full_mask fallback
+    bad_key = make_seed_cache_key(seed=99, width=64, height=64, prompt="dense forest")
+    cfg_bad = MaskPoolConfig(
+        mode="auto", steps=4, warmup_steps=0, tail_steps=0, dilation=0,
+        mask_cache=cache, cache_key=bad_key,
+    )
+    with MaskPool(model, cfg_bad) as p_bad:
+        for _ in range(4):
+            model.forward(**inputs)
+    assert p_bad.stats.fallback_reason == "full_mask"
+    assert bad_key not in cache

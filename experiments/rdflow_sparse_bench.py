@@ -102,9 +102,11 @@ def make_auto_sparse_forward(
     dilation=1,
     sparse_windows=True,
     init_mask=None,
+    init_mask_source="bw_mask",
     silhouette_predictor=None,
     predictor_thresh=0.5,
     min_savings=0.0,
+    on_mask_ready=None,
     state=None,
 ):
     from rdflow.layers import grid_xy, merge, split, rope_tables, timestep_embed
@@ -220,7 +222,7 @@ def make_auto_sparse_forward(
         if state["keep_idx"] is None:
             if init_mask is not None:
                 m16 = load_bw_mask16(init_mask, thresh=0.5, dilation=dilation, device=x_t.device)
-                _set_mask16(m16, "bw_mask")
+                _set_mask16(m16, init_mask_source)
             elif silhouette_predictor is not None:
                 dropped_p = ~text_mask.any(1)
                 t_clean = torch.where(dropped_p[:, None, None], torch.zeros_like(text), text)
@@ -258,6 +260,8 @@ def make_auto_sparse_forward(
         state["sparse_steps"] += 1
         if state.get("first_sparse_step") is None:
             state["first_sparse_step"] = s
+            if on_mask_ready is not None and state.get("mask16") is not None:
+                on_mask_ready(state["mask16"])
 
         cfg = self.cfg
         B = x_t.shape[0]

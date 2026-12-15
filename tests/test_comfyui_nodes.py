@@ -23,6 +23,7 @@ from comfyui_maskpool.nodes import (
     MaskPoolPredictMask,
     MaskPoolRemoteGenerate,
     _validate_server_url,
+    clear_seed_mask_cache,
 )
 from comfyui_maskpool.preview import discover_bw_models
 from silhouette_net import train_predictor
@@ -436,3 +437,50 @@ def test_remote_generate_dense_server_claims_no_measured_savings_and_supports_bo
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_comfyui_patch_reuses_same_seed_mask_and_skips_warmup(monkeypatch):
+    clear_seed_mask_cache()
+    _install_stub_rdflow(monkeypatch)
+    try:
+        model, _, _ = _make_stub_rdflow_model()
+        ts = [0.0, 0.2, 0.4, 0.6, 0.8, 0.95]
+
+        patch = MaskPoolPatch()
+
+        # Run 1 (seed=42, cache miss): warmup=2 -> first sparse step is 3
+        patched_1, state_1, _ = patch.apply(
+            model=model, bw_model="none", steps=6, warmup_steps=2, tail_steps=1,
+            dilation=1, show_mask=False, reuse_seed_mask=True, seed=42,
+        )
+        assert state_1["cache_hit"] is False
+        for t_val in ts:
+            patched_1(**_sample_inputs(t_val, fg_box=(20, 44, 20, 44)))
+        assert state_1["mask_source"] == "auto"
+        assert state_1["first_sparse_step"] == 3
+        assert state_1["sparse_steps"] == 3
+
+        # Run 2 (seed=42, cache hit): skips warmup -> first sparse step is 1
+        patched_2, state_2, _ = patch.apply(
+            model=model, bw_model="none", steps=6, warmup_steps=2, tail_steps=1,
+            dilation=1, show_mask=False, reuse_seed_mask=True, seed=42,
+        )
+        assert state_2["cache_hit"] is True
+        for t_val in ts:
+            patched_2(**_sample_inputs(t_val, fg_box=(20, 44, 20, 44)))
+        assert state_2["mask_source"] == "seed_cache"
+        assert state_2["first_sparse_step"] == 1
+        assert state_2["sparse_steps"] == 5
+
+        # Run 3 (different seed=99): misses cache -> normal warmup
+        patched_3, state_3, _ = patch.apply(
+            model=model, bw_model="none", steps=6, warmup_steps=2, tail_steps=1,
+            dilation=1, show_mask=False, reuse_seed_mask=True, seed=99,
+        )
+        assert state_3["cache_hit"] is False
+        for t_val in ts:
+            patched_3(**_sample_inputs(t_val, fg_box=(20, 44, 20, 44)))
+        assert state_3["mask_source"] == "auto"
+        assert state_3["first_sparse_step"] == 3
+    finally:
+        clear_seed_mask_cache()
