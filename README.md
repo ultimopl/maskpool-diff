@@ -16,6 +16,34 @@ When generating sprites, characters, or isolated objects on transparent or solid
 
 ---
 
+## Quick Start
+
+> Full step-by-step setup, env-var cheat sheet, and troubleshooting: **[docs/QUICKSTART.md](docs/QUICKSTART.md)**
+
+**1. Prebuilt C++ Binaries (`v0.1.1`, no compilation):**
+```bash
+# Vulkan (or swap 'vulkan' -> 'cuda' for NVIDIA GPUs)
+curl -LO https://github.com/ultimopl/maskpool-diff/releases/download/v0.1.1/maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz
+tar -xzf maskpool-diff-sd-cpp-linux-x64-vulkan.tar.gz
+
+RD_FLOW_MASKPOOL=1 ./sd-cli --model rd-flow-64-f32.gguf --llm qwen3-vl-4b-l27-q8_0.gguf -p "pixel art knight, transparent background" -o out.png
+# Also supports: QWEN_MASKPOOL=1 (Qwen-Image-Edit) and FLUX2_MASKPOOL=1 (experimental FLUX.2)
+```
+
+**2. Python API & Tests (`uv`, Python 3.11+):**
+```bash
+git clone https://github.com/ultimopl/maskpool-diff.git && cd maskpool-diff
+uv sync --locked && uv run pytest -q
+```
+
+**3. ComfyUI Custom Nodes:**
+```bash
+/path/to/ComfyUI/.venv/bin/pip install -e /path/to/maskpool-diff
+ln -s /path/to/maskpool-diff/comfyui_maskpool /path/to/ComfyUI/custom_nodes/comfyui_maskpool
+```
+
+---
+
 ## How It Works
 
 ```
